@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.55"
+VERSION = "0.0.56"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -283,7 +283,9 @@ JS_CORE = r"""
         }
         return false;
       }
-      return isVisible(el);
+      // V-0.0.56：elementsByText 内部已对每个候选调用 isVisible 过滤，
+      // 这里无需再查一次（getBoundingClientRect + getComputedStyle 会强制 reflow）。
+      return true;
     });
     // 优先策略：历史确认成功率高的题型排前面（只调顺序，不过滤任何候选）。
     // Array.prototype.sort 在现代内核稳定，同分候选维持原 DOM 顺序。
@@ -415,12 +417,21 @@ JS_CORE = r"""
       return true;
     } catch (e) { return false; }
   }
+  // V-0.0.56 性能：AudioContext 单例复用。原每次发现按钮都 new AudioContext()，
+  // 创建/销毁音频上下文是重量级操作（还会累积到浏览器上下文数量上限触发警告）；
+  // 复用一个实例，每次只建轻量 oscillator。
+  let _audioCtx = null;
   function beep() {
     if (!cfg.sound) return;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      const ctx = new AC();
+      if (!_audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        _audioCtx = new AC();
+      }
+      // 浏览器自动播放策略可能让上下文处于 suspended，用户交互后需 resume
+      if (_audioCtx.state === 'suspended') _audioCtx.resume().catch(() => {});
+      const ctx = _audioCtx;
       const o = ctx.createOscillator(), g = ctx.createGain();
       o.connect(g); g.connect(ctx.destination);
       o.type = 'square';
@@ -430,6 +441,7 @@ JS_CORE = r"""
       g.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + 0.01);
       g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
       o.start(); o.stop(ctx.currentTime + 0.2);
+      o.onended = () => { try { o.disconnect(); g.disconnect(); } catch (e) {} };
     } catch (e) {}
   }
 
@@ -608,12 +620,20 @@ JS_CORE = r"""
     renderState();
   }
 
+  // V-0.0.56 性能：日志 DOM 渲染节流。原 log() 每次都 renderLog() 重建最多 80 条
+  // innerHTML；高频刷新（100ms 级）时每秒重建十几次，主线程开销明显。
+  // 日志数据仍实时写入 state.logs 并实时同步后台；只有面板 DOM 合并到 150ms 一刷。
+  let _logRenderTimer = null;
+  function scheduleRenderLog() {
+    if (_logRenderTimer) return;
+    _logRenderTimer = setTimeout(() => { _logRenderTimer = null; renderLog(); }, 150);
+  }
   function log(msg, type) {
     const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
     state.logs.unshift({ time, msg, type: type || '' });
     if (state.logs.length > 80) state.logs.pop();
     console.log('[抢单助手]', time, msg);
-    renderLog();
+    scheduleRenderLog();
     // 实时同步到后台输出日志（带面板时间）：后台与面板看到同一条日志源，
     // 这样每次刷新的确切时间都会打印在控制台，不再需要每 15 秒汇总一次。
     try {
@@ -3228,15 +3248,29 @@ def grab_frame_of(pg):
         frames = list(pg.frames)
     except Exception:
         return None
+    # V-0.0.56 性能：fr.evaluate(CHECK_JS) 是跨进程往返，守护循环每轮都会调用。
+    # 先用 URL 快速筛掉明显无关的 frame（about:blank / 静态资源 / 无关域名），
+    # 只对 URL 可能承载抢单页的 frame 才做昂贵的文本检查。
+    def _plausible(f):
+        try:
+            u = f.url or ''
+        except Exception:
+            return False
+        if not u or u.startswith('about:') or u.startswith('chrome://'):
+            return False
+        # 抢单页一定在 zhidao/baijiahao 域；会话页已在上面排除
+        return bool(re.search(r'(zhidao|baijiahao)\.baidu\.com', u, re.I))
+    # 第一轮：URL 含 grabbing-orders 的最高优先，直接精确检查
     for fr in frames:
         try:
             if 'grabbing-orders' in (fr.url or '') and fr.evaluate(CHECK_JS):
                 return fr
         except Exception:
             pass
+    # 第二轮兜底：仅对"可能是百度业务页"的 frame 做文本检查，跳过无关页面
     for fr in frames:
         try:
-            if fr.evaluate(CHECK_JS):
+            if _plausible(fr) and fr.evaluate(CHECK_JS):
                 return fr
         except Exception:
             pass
@@ -4354,11 +4388,14 @@ def run_account(key, cfg, stop_event, headless=False):
                 # 不会因主循环加快而成倍增加开销。
                 time.sleep(1)
 
-                # 每轮给所有标签页注入会话页确认脚本（幂等，与自动答题开关无关）。
-                # 只有这个脚本确认了 pending，抢单才算成功、才会计数和播报。
+                # V-0.0.56 性能：会话确认脚本只需注入【会话页】——它不是给抢单页用的。
+                # 原逻辑每轮对所有非空白页（含抢单页/中台页）evaluate，等于每秒若干次
+                # 无用的跨进程往返；现在只对会话页（通常 0~2 个）注入。
+                # 保留每轮注入（不缓存"已注入"）：用户手动刷新会话页会重建 document
+                # 使 __bjhConfirmGrab 消失，每轮幂等重注入才能保证确认不漏。
                 try:
                     for _pg in ctx.pages:
-                        if is_blank_page(_pg):
+                        if is_blank_page(_pg) or not is_session_page(_pg):
                             continue
                         try:
                             _pg.evaluate(SESSION_CONFIRM_JS)
