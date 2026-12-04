@@ -1,0 +1,9 @@
+{
+  "LLM_BACKEND": "workbuddy",
+  "workbuddy_endpoint": "https://你的应用名.app.workbuddy.host",
+  "workbuddy_publishable_key": "wbpk_你的publishableKey",
+  "LLM_MODEL": "auto",
+  "LLM_ENDPOINT": "",
+  "LLM_API_KEY": "",
+  "_comment": "复制本文件为 config.json 后填写真实值。workbuddy=免密钥云服务；openai=自建兼容接口；manual=仅人工不生成。切勿把真实 config.json 提交到版本库。"
+}

@@ -1,0 +1,72 @@
+# ============================================================
+#  F:\baidudati-scan 项目 .gitignore
+# ============================================================
+
+# ---------- Python 缓存 / 字节码 ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ---------- 虚拟环境 / 依赖 ----------
+.venv/
+venv/
+env/
+ENV/
+.pip/
+pip-wheel-metadata/
+*.egg-info/
+
+# ---------- IDE / 编辑器 ----------
+.idea/
+.workbuddy/
+.vscode/
+*.iml
+*.sublime-workspace
+*~
+*.swp
+
+# ---------- 测试 / 临时诊断脚本与截图 ----------
+probe_*.py
+verify_*.py
+# 一次性诊断脚本（下划线开头，非项目正式模块）
+_*.py
+# 例外：正式的方向判定验证脚本需入库
+!baijiahao-grabber/verify_orientation.py
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.webp
+
+# ---------- 运行期产物 ----------
+# 抢单助手锁文件
+_grabber.lock
+*.lock
+# 验证码失败截图 dump
+bjh_captcha_dump/
+# 早期独立 profile 数据目录
+bjh-profile-*/
+# Firefox 专用 profile（含百度登录态，绝不入库）
+_firefox_profile/
+# 日志
+*.log
+
+# ---------- 敏感配置（含云服务密钥，绝不入库）----------
+# 使用 config.example.json 作为模板，本地复制为 config.json 后填写
+baijiahao-grabber/config.json
+
+# ---------- WorkBuddy 内部数据（应用标记/记忆，非源码）----------
+.workbuddy/
+*.genie
+
+# ---------- OS 生成文件 ----------
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---------- 打包产物 ----------
+build/
+dist/
+*.spec
