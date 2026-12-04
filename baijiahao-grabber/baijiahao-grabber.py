@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.53"
+VERSION = "0.0.54"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3078,10 +3078,17 @@ def grab_url_is_direct(u):
     return bool(u) and 'grabbing-orders' in u
 
 
-def pick_blank_or_new_page(ctx):
+def pick_blank_or_new_page(ctx, retries=3):
     """只复用空白标签页；没有就新建一个。
     恢复抢单时【绝不能】复用用户正在看的页面（会话页/中台页/其它业务页），
-    否则会把用户正在浏览的标签导航走——这正是用户反馈的问题。"""
+    否则会把用户正在浏览的标签导航走——这正是用户反馈的问题。
+
+    V-0.0.54 修复：
+      ① 旧代码在 ctx.new_page() 失败时 return pages[0]，可能把用户正在看的
+         会话页当"新标签页"返回，随后被导航走（正是用户反复反馈的现象）；
+      ② 现在只新建、绝不回退复用普通页面，并对 new_page 做短重试；
+      ③ 全部失败返回 None，由调用方退避下轮重试，不中断抢单守护。
+    """
     try:
         pages = [p for p in ctx.pages if not p.is_closed()]
     except Exception:
@@ -3092,10 +3099,14 @@ def pick_blank_or_new_page(ctx):
                 return pg
         except Exception:
             continue
-    try:
-        return ctx.new_page()
-    except Exception:
-        return pages[0] if pages else None
+    # 只新建，绝不回退复用 pages[0]（那可能是用户正在看的会话页）
+    for i in range(max(1, int(retries))):
+        try:
+            return ctx.new_page()
+        except Exception:
+            if i < int(retries) - 1:
+                time.sleep(0.3 * (i + 1))
+    return None
 
 
 def pg_url(pg):
@@ -4624,49 +4635,55 @@ def run_account(key, cfg, stop_event, headless=False):
                                     # 绝不复用用户正在看的页面，否则会把用户页面导航走。
                                     newpage = pick_blank_or_new_page(ctx)
                                     if newpage is None:
-                                        raise RuntimeError("没有可用的新标签页")
-                                    try:
-                                        newpage.set_viewport_size({"width": vpv[0], "height": vpv[1]})
-                                    except Exception:
-                                        pass
-                                    # 进入抢单页：Firefox 走 PC 三步流程，Chrome 直达
-                                    _gp, _gf = enter_grab_view(ctx, newpage, acc, grab_url, timeout=25)
-                                    if _gf is not None:
-                                        # 面板恢复左侧吸顶，不遮挡会话页功能
+                                        # V-0.0.54：浏览器刚忙 / 窗口重建时 new_page 会偶发失败。
+                                        # 绝不抛异常中断守护，也绝不回退复用用户会话页；
+                                        # 会话页保持不动，退避下轮再试。
+                                        log(acc, "暂时无法新建抢单标签页（浏览器可能正忙），"
+                                                 "会话页保持不动，下轮重试")
+                                        grab_restore_fail = min(6, grab_restore_fail + 1)
+                                        grab_missing_since = 0
+                                    else:
                                         try:
-                                            _gp.evaluate(
-                                                "() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); "
-                                                "localStorage.removeItem('__BJH_GRABBER_POS_V2__'); } catch(e){} }")
-                                            # 账号类型同样写入新标签页，保证恢复后的播报前缀不丢
-                                            _acc_type2 = str(acc.get("accountType") or "").strip()
-                                            if _acc_type2:
-                                                _gp.evaluate(
-                                                    "(t) => { try { localStorage.setItem('__BJH_ACCOUNT_TYPE__', t); } catch(e){} }",
-                                                    _acc_type2)
-                                            _gp.evaluate(TOP_PANEL_JS)
+                                            newpage.set_viewport_size({"width": vpv[0], "height": vpv[1]})
                                         except Exception:
                                             pass
-                                        _gf.evaluate(js)
-                                        injected_frame = _gf
-                                        last_url = _gf.url
-                                        page = _gp
-                                        # 流程若另开了标签页承载抢单页，关掉临时的中台页，避免标签堆积
-                                        if newpage is not None and _gp is not newpage:
+                                        # 进入抢单页：Firefox 走 PC 三步流程，Chrome 直达
+                                        _gp, _gf = enter_grab_view(ctx, newpage, acc, grab_url, timeout=25)
+                                        if _gf is not None:
+                                            # 面板恢复左侧吸顶，不遮挡会话页功能
+                                            try:
+                                                _gp.evaluate(
+                                                    "() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); "
+                                                    "localStorage.removeItem('__BJH_GRABBER_POS_V2__'); } catch(e){} }")
+                                                # 账号类型同样写入新标签页，保证恢复后的播报前缀不丢
+                                                _acc_type2 = str(acc.get("accountType") or "").strip()
+                                                if _acc_type2:
+                                                    _gp.evaluate(
+                                                        "(t) => { try { localStorage.setItem('__BJH_ACCOUNT_TYPE__', t); } catch(e){} }",
+                                                        _acc_type2)
+                                                _gp.evaluate(TOP_PANEL_JS)
+                                            except Exception:
+                                                pass
+                                            _gf.evaluate(js)
+                                            injected_frame = _gf
+                                            last_url = _gf.url
+                                            page = _gp
+                                            # 流程若另开了标签页承载抢单页，关掉临时的中台页，避免标签堆积
+                                            if _gp is not newpage:
+                                                try:
+                                                    newpage.close()
+                                                except Exception:
+                                                    pass
+                                            log(acc, f"✔ 新抢单标签页已就绪（{pg_url(_gp)[:70]}），"
+                                                     "继续一轮一轮刷新抢题")
+                                            grab_restore_fail = 0
+                                        else:
+                                            log(acc, "新抢单标签页未就绪，下轮重试")
+                                            grab_restore_fail = min(6, grab_restore_fail + 1)
                                             try:
                                                 newpage.close()
                                             except Exception:
                                                 pass
-                                        log(acc, f"✔ 新抢单标签页已就绪（{pg_url(_gp)[:70]}），"
-                                                 "继续一轮一轮刷新抢题")
-                                        grab_restore_fail = 0
-                                    else:
-                                        log(acc, "新抢单标签页未就绪，下轮重试")
-                                        grab_restore_fail = min(6, grab_restore_fail + 1)
-                                        try:
-                                            if newpage is not None:
-                                                newpage.close()
-                                        except Exception:
-                                            pass
                                 except Exception as e:
                                     log(acc, f"恢复抢单标签页异常：{str(e)[:80]}")
                                     try:
