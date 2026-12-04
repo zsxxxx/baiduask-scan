@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.56"
+VERSION = "0.0.6"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1230,7 +1230,17 @@ JS_CORE = r"""
         + `<span title="发现=识别到可点击抢单按钮的次数">发现 <b>${state.stats.found}</b></span><br>`
         + `已抢到 <b>${state.stats.grabs}</b> 题 · 点击 <b>${state.stats.attempts || 0}</b> 次 · 已运行 <b>${mins}</b> 分钟<br>间隔 ${iv} · 上次刷新 ${agoTxt}<br>${annIv}`
         + `<br><span class="bjh-g-types" title="按历史确认次数统计的题目类型">类型 ${String(typeTop).replace(/</g, '&lt;')}</span>`;
-    }    pushState();
+    }
+    // V-0.0.57 性能：renderStats 每次刷新（快至 100ms）都会调用，
+    // 而 pushState 要构造大状态对象 + 跨 frame postMessage 给顶层面板。
+    // 这里节流到 300ms 一次，显示延迟不超过 0.3 秒用户无感；
+    // 抢单确认 / ping 等需要实时性的路径仍直接调 pushState()，不受影响。
+    pushStateThrottled();
+  }
+  let _pushTimer = null;
+  function pushStateThrottled() {
+    if (_pushTimer) return;
+    _pushTimer = setTimeout(() => { _pushTimer = null; pushState(); }, 300);
   }
   // 已抢到题目列表：显示最近 3 条（题目摘要 + 时间），方便确认抢到了什么
   function renderGrabbed() {
@@ -4495,17 +4505,25 @@ def run_account(key, cfg, stop_event, headless=False):
                     except Exception:
                         pass
 
-                # 每 6 秒给所有 frame 注入"自动答题监听"（幂等，重复注入会自动跳过）。
-                # 抢到单后聊天输入区可能出现在新的 frame 里，这里持续覆盖。
-                if auto_reply and time.time() - last_chat_inject >= 6:
+                # V-0.0.57 性能：答题监听只注入【会话页】（聊天发生的唯一场所），
+                # 不再对抢单页/中台页及其所有 frame 反复 evaluate。
+                # 脚本自带 __BJH_CHAT_WATCHER__ 幂等保护，每轮重注入保证会话页
+                # 被用户刷新后仍能恢复监听；间隔 6 秒 → 8 秒，进一步降低跨进程往返。
+                if auto_reply and time.time() - last_chat_inject >= 8:
                     last_chat_inject = time.time()
                     try:
                         for pg in ctx.pages:
-                            for fr in pg.frames:
-                                try:
-                                    fr.evaluate(CHAT_REPLY_JS)
-                                except Exception:
-                                    pass
+                            if is_blank_page(pg) or not is_session_page(pg):
+                                continue
+                            try:
+                                pg.evaluate(CHAT_REPLY_JS)
+                                for fr in pg.frames:
+                                    try:
+                                        fr.evaluate(CHAT_REPLY_JS)
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
                     except Exception:
                         pass
 
@@ -4631,13 +4649,25 @@ def run_account(key, cfg, stop_event, headless=False):
                     except Exception:
                         pass
 
-                # 每 4 秒检测一次验证码（主页面 + 所有 frame）
-                if captcha_solver and time.time() - last_captcha_check >= 4:
+                # V-0.0.57 性能：验证码只出现在【抢单页/主壳页】，无需每 4 秒对
+                # 所有标签页（含会话页、无关页）及其 frame 逐个 detect_captcha。
+                # 收窄到：抢单页 frame + 非会话页的顶层 page；跳过会话页及其 iframe。
+                # 间隔 4 秒 → 5 秒（验证码本身有 30 秒+ 处理窗口，5 秒足够及时）。
+                if captcha_solver and time.time() - last_captcha_check >= 5:
                     last_captcha_check = time.time()
                     try:
-                        targets_to_check = list(ctx.pages) + [
-                            fr for pg in ctx.pages for fr in pg.frames
-                        ]
+                        targets_to_check = []
+                        for pg in ctx.pages:
+                            if is_blank_page(pg) or is_session_page(pg):
+                                continue
+                            targets_to_check.append(pg)
+                            for fr in pg.frames:
+                                try:
+                                    if (fr.url or '').startswith('about:'):
+                                        continue
+                                    targets_to_check.append(fr)
+                                except Exception:
+                                    pass
                         handled = False
                         for t in targets_to_check:
                             try:

@@ -10,6 +10,7 @@
     - V-0.0.1 为初始化版本号
     - 每次提交 +0.0.1（补丁位加 1），例如 V-0.0.1 → V-0.0.2 → V-0.0.3
     - 每个版本对应一个 git tag：V-0.0.1、V-0.0.2、...
+    - commit message 格式：「V-x.y.z 改动说明」（版本号在开头，用户明确要求）
     - 典型流程：改完代码 → 运行本脚本 → 自动递增 + 提交 + 打 tag
     - git 仓库根目录默认为本脚本上级目录，可用环境变量 BJH_REPO 覆盖
 """
@@ -57,7 +58,9 @@ def main():
     with open(MAIN, "w", encoding="utf-8", newline="") as f:
         f.write(new_text)
 
-    msg = f"{sys.argv[1].strip()} ({new_tag})"
+    # 用户明确要求（2026-12-04）：commit message 版本号放开头，
+    # 格式「V-x.y.z 改动说明」，与截图里「V-0.0.1 初始化版本」一致。
+    msg = f"{new_tag} {sys.argv[1].strip()}"
     try:
         # 把本次改动（含版本号更新）一并提交；被 .gitignore 忽略的文件不会进入提交
         git("add", "-A")
