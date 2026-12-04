@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.54"
+VERSION = "0.0.55"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -167,9 +167,11 @@ JS_CORE = r"""
     probeMaxMs: 35000,
     probeAfterMs: 60000,
     autoGrab: true,
-    grabScanMs: 250,
-    grabDelayMs: 100,
-    postGrabCooldownMs: 1200,
+    // V-0.0.55 抢单提速：扫描 250→160ms、点击延迟 100→30ms、冷却 1200→600ms。
+    // 秒杀场景下这三项直接决定"发现单到点下去"的端到端延迟，压缩后抢单命中率更高。
+    grabScanMs: 160,
+    grabDelayMs: 30,
+    postGrabCooldownMs: 600,
     sound: true,
     // 语音播报（浏览器 Web Speech API，无需额外依赖）
     // 两类提醒：①抢到新单 ②会话里有人发消息但一直没回复
@@ -295,17 +297,27 @@ JS_CORE = r"""
   }
   // 取抢单按钮所在"题目卡片"的文字，用于红线检测。
   // 逐级向上找包含足够文字的容器（卡片通常带 class 含 card/item/task/list 等）。
+  // V-0.0.55 性能：cardText 在一次扫描里被 isPaidDocument / hitRedline /
+  // cachedClassify / featuresOf 重复调用，每次都向上遍历 6 层 DOM + 读 innerText
+  // （innerText 会触发 reflow，是最贵的操作之一）。用 WeakMap 按元素缓存，
+  // 同一 DOM 节点只算一次；节点被页面销毁后弱引用自动回收，不会泄漏。
+  const cardTextCache = new WeakMap();
   function cardText(el) {
+    if (!el) return '';
+    const cached = cardTextCache.get(el);
+    if (cached !== undefined) return cached;
     let cur = el, best = '';
     for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
       const t = norm(cur.innerText || cur.textContent || '');
       if (t.length > best.length && t.length < 600) best = t;
       const cls = (typeof cur.className === 'string') ? cur.className : '';
       if (/card|item|task|question|list|order|题目|列表/i.test(cls) && t.length > 8) {
-        return t;   // 命中卡片容器，直接返回
+        cardTextCache.set(el, t);   // 命中卡片容器，直接返回并缓存
+        return t;
       }
       cur = cur.parentElement;
     }
+    cardTextCache.set(el, best);
     return best;
   }
   function hitRedline(el) {
@@ -485,6 +497,7 @@ JS_CORE = r"""
 
   const state = {
     running: false, refreshTimer: null, scanTimer: null, grabDebounce: null,
+    refreshScanTimer: null,  // V-0.0.55：刷新落地后的即时补扫 timer
     // attempts=点击过多少次抢单按钮；grabs=经会话页确认后真正抢到的单数
     stats: { refresh: 0, found: 0, attempts: 0, grabs: 0, scan: 0, startAt: 0 },
     logs: [], lastGrabAt: 0, busy: false, seen: new Map(),
@@ -588,6 +601,8 @@ JS_CORE = r"""
     state.yielded = true;
     clearTimeout(state.refreshTimer);
     clearTimeout(state.scanTimer);
+    clearTimeout(state.refreshScanTimer);
+    clearTimeout(state.grabDebounce);
     state.running = false;
     log('检测到更新的抢单实例，已自动让出刷新/扫描（避免重复刷新）', 'info');
     renderState();
@@ -681,6 +696,12 @@ JS_CORE = r"""
               markSharedRefresh(_prevShared);
               renderStats();
               return;
+            }
+            if (ok === true) {
+              // V-0.0.55 核心提速：刷新真实落地后立刻唤醒一次扫描，
+              // 不再等下一拍固定轮询。React 渲染新题目需约 120ms，
+              // tryGrab 靠 signature 去重防重复点击，多扫不误抢。
+              scheduleScanAfterRefresh();
             }
             if (!ok && (!state.lastTopRefreshWarn || Date.now() - state.lastTopRefreshWarn > 30000)) {
               state.lastTopRefreshWarn = Date.now();
@@ -836,6 +857,17 @@ JS_CORE = r"""
     clearTimeout(state.grabDebounce);
     state.grabDebounce = setTimeout(() => tryGrab(false), 60);
   }
+  // V-0.0.55：刷新落地后立即补一次扫描。用独立 timer 避免与 scheduleScanSoon
+  // 的 60ms 唤醒互相清掉；等 React 渲染新题目 110ms 后触发。
+  // signature 去重保证同一按钮 10 秒内不会被重复点击，因此这次补扫只会更快
+  // 发现新单，不会造成重复抢单或重复计数。
+  function scheduleScanAfterRefresh() {
+    if (!state.running || !isSchedOwner()) return;
+    clearTimeout(state.refreshScanTimer);
+    state.refreshScanTimer = setTimeout(() => {
+      if (state.running && isSchedOwner()) tryGrab(false);
+    }, 110);
+  }
   function start() {
     if (state.running) return;
     state.running = true;
@@ -860,6 +892,7 @@ JS_CORE = r"""
     clearTimeout(state.refreshTimer);
     clearTimeout(state.scanTimer);
     clearTimeout(state.grabDebounce);
+    clearTimeout(state.refreshScanTimer);
     state.scanTimer = null;
     log('■ 已停止');
     renderState();
@@ -3938,6 +3971,11 @@ def run_account(key, cfg, stop_event, headless=False):
             # 无论页面上有多少调度器、多少 frame 在跑，真实点击"刷新"的频率
             # 都不会超过用户设定的最小间隔。manual=True（面板"立即刷新"）不节流。
             _refresh_gate = {"at": 0.0, "warned": 0.0}
+            # V-0.0.55 刷新定位缓存：记住上次成功点中的 target（frame/page 引用）。
+            # 抢单页 DOM 稳定，刷新按钮位置不变，下次直接对同一 target 定位点击，
+            # 省去"遍历所有 frame × 3 种 locator × count()+click()"的十几次跨进程往返。
+            # frame 若被页面重建/关闭，click 会抛异常 → 自动失效并回退全量扫描。
+            _refresh_target_cache = {"target": None, "fails": 0}
 
             def _top_refresh(manual=False, min_ms=None):
                 # ① 频率闸门。min_ms 由前端传入"面板实际生效的最小间隔"，
@@ -3957,6 +3995,17 @@ def run_account(key, cfg, stop_event, headless=False):
                             log(acc, f"⏱ 刷新已节流（距上次真实刷新 {int(_gap_ms)}ms "
                                      f"< 最小间隔 {int(_min_ms)}ms）")
                         return "throttled"
+                # V-0.0.55 快路径：先直接点上次成功的 target，命中即返回（1 次定位）。
+                # frame 被重建/关闭时 click 抛异常，自动清缓存走下面的全量扫描。
+                _cached = _refresh_target_cache.get("target")
+                if _cached is not None:
+                    try:
+                        if _click_refresh_in(_cached):
+                            _refresh_gate["at"] = time.time()
+                            return True
+                    except Exception:
+                        pass
+                    _refresh_target_cache["target"] = None
                 # 刷新按钮可能在顶层主壳页，也可能在抢单 iframe 内（两种百度页面结构都存在）。
                 # 依次扫描：抢单 iframe → 顶层 page → 其余 frame，命中即真实点击。
                 frames = [fr for pg in ctx.pages for fr in pg.frames]
@@ -3976,6 +4025,7 @@ def run_account(key, cfg, stop_event, headless=False):
                     if _click_refresh_in(t):
                         # 只有真的点到了才算一次"真实刷新"，节流基准才准确
                         _refresh_gate["at"] = time.time()
+                        _refresh_target_cache["target"] = t   # 记住命中位置供下次快路径用
                         return True
                     try:
                         tried.append((t.url or '')[:40])
@@ -4298,7 +4348,11 @@ def run_account(key, cfg, stop_event, headless=False):
             except Exception:
                 pass
             while not stop_event.is_set():
-                time.sleep(2)
+                # V-0.0.55：2 秒 → 1 秒。抢到单后百度把当前 tab 跳到会话页，
+                # 循环越快发现抢单页丢失、越快另开 tab 恢复，抢单空窗越短越不漏单。
+                # 各重检测项（面板4s/答题6s/诊断15s/验证码4s）仍有独立节流，
+                # 不会因主循环加快而成倍增加开销。
+                time.sleep(1)
 
                 # 每轮给所有标签页注入会话页确认脚本（幂等，与自动答题开关无关）。
                 # 只有这个脚本确认了 pending，抢单才算成功、才会计数和播报。
@@ -4605,11 +4659,12 @@ def run_account(key, cfg, stop_event, headless=False):
                         #  ② 新标签页走与账号配置一致的入口：Firefox 走 PC 端流程
                         #     【咨询中台】→【咨询抢单】→【去抢单】，Chrome 直达，
                         #     绝不再退回旧百家号壳页；
-                        #  ③ 恢复延迟从 10 秒压到 3 秒，抢单空窗越短越不漏单。
+                        #  ③ 恢复延迟 V-0.0.55 再压到 1.5 秒（原 3 秒），
+                        #     配合主循环 1 秒节拍，抢单空窗从约 5 秒降到约 3 秒。
                         if not grab_missing_since:
                             grab_missing_since = time.time()
                         elif time.time() - grab_missing_since >= (
-                                3 if grab_restore_fail == 0 else min(30, 5 * grab_restore_fail)):
+                                1.5 if grab_restore_fail == 0 else min(24, 4 * grab_restore_fail)):
                             grab_missing_since = 0
                             # 先确认没有别的 tab 还停在抢单页，避免重复开
                             other_grab = False
@@ -4776,9 +4831,9 @@ def main():
                     help="刷新最小间隔 ms（不填则用面板上次填写值，兜底 4000）")
     ap.add_argument("--interval-max", type=int, default=None,
                     help="刷新最大间隔 ms（不填则用面板上次填写值，兜底 8000）")
-    ap.add_argument("--scan", type=int, default=250, help="抢单扫描周期 ms")
-    ap.add_argument("--cooldown", type=int, default=1200, help="抢单冷却 ms")
-    ap.add_argument("--grab-delay", type=int, default=100, help="发现后延迟点击 ms")
+    ap.add_argument("--scan", type=int, default=160, help="抢单扫描周期 ms（V-0.0.55 由 250 收紧）")
+    ap.add_argument("--cooldown", type=int, default=600, help="抢单冷却 ms（V-0.0.55 由 1200 收紧）")
+    ap.add_argument("--grab-delay", type=int, default=30, help="发现后延迟点击 ms（V-0.0.55 由 100 收紧）")
     ap.add_argument("--no-grab", action="store_true", help="只刷新不抢单")
     ap.add_argument("--no-sound", action="store_true", help="关闭提示音")
     ap.add_argument("--no-voice", action="store_true", help="关闭抢到新单的语音播报")
