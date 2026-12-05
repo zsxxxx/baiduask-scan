@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.9"
+VERSION = "0.0.10"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -2962,6 +2962,13 @@ def launch_context(pw, acc, headless=False):
             "media.autoplay.default": 0,
             "media.autoplay.blocking_policy": 0,
             "media.autoplay.block-webaudio": False,
+            # V-0.0.10：让 window.open('_blank') 在【同一窗口的新标签页】打开，
+            # 而不是新开一个浏览器窗口。Playwright Firefox 的 ctx.new_page()
+            # 会新开独立窗口（已知行为差异，GitHub #4123），所以恢复抢单时
+            # 改用 window.open + expect_page；这些偏好是让 _blank 走 tab 的关键。
+            # 3 = 新标签页；restriction=0 = 不对 window.open 强制改回新窗口。
+            "browser.link.open_newwindow": 3,
+            "browser.link.open_newwindow.restriction": 0,
         }
         c = pw.firefox.launch_persistent_context(prof, **kw)
         log(acc, "✔ 已用 Playwright 内置 Firefox 内核启动（专用 profile）")
@@ -3419,8 +3426,8 @@ def grab_url_is_direct(u):
     return bool(u) and 'grabbing-orders' in u
 
 
-def pick_blank_or_new_page(ctx, retries=3):
-    """只复用空白标签页；没有就新建一个。
+def pick_blank_or_new_page(ctx, retries=3, browser_type=None, acc=None):
+    """只复用空白标签页；没有就在【同一窗口】新建一个 tab。
     恢复抢单时【绝不能】复用用户正在看的页面（会话页/中台页/其它业务页），
     否则会把用户正在浏览的标签导航走——这正是用户反馈的问题。
 
@@ -3429,6 +3436,15 @@ def pick_blank_or_new_page(ctx, retries=3):
          会话页当"新标签页"返回，随后被导航走（正是用户反复反馈的现象）；
       ② 现在只新建、绝不回退复用普通页面，并对 new_page 做短重试；
       ③ 全部失败返回 None，由调用方退避下轮重试，不中断抢单守护。
+
+    V-0.0.10 修复（Firefox 新开【独立窗口】而非并列 tab）：
+      Playwright 的 context.new_page() 在 Firefox persistent context 下会
+      新开一个独立的浏览器窗口（已知行为差异，GitHub playwright#4123），
+      而 Chrome 下是同一窗口新 tab。用户明确要求与 Chrome 一致：
+      人工点开咨询消息后，抢单恢复要在【同一窗口新开并列 tab】。
+      因此 Firefox 改用 window.open('about:blank','_blank') 从现有页面打开
+      新 tab，再用 ctx.expect_page() 捕获；配合 firefox_user_prefs 的
+      browser.link.open_newwindow=3 确保 _blank 走 tab 而非新窗口。
     """
     try:
         pages = [p for p in ctx.pages if not p.is_closed()]
@@ -3440,6 +3456,39 @@ def pick_blank_or_new_page(ctx, retries=3):
                 return pg
         except Exception:
             continue
+
+    # V-0.0.10：Firefox 用 window.open 从现有页面开同窗口新 tab
+    is_ff = (browser_type == "firefox") or (acc and acc.get("browser") == "firefox")
+    if is_ff:
+        # 找一个可作为触发源的现有页面：优先普通百度页（会话页也算，只要没关），
+        # window.open 本身不改变源页面 URL，不会把用户看的会话页导航走。
+        source = None
+        for pg in pages:
+            try:
+                if is_blank_page(pg):
+                    continue
+                u = pg_url(pg)
+                if u and u.startswith("http"):
+                    source = pg
+                    break
+            except Exception:
+                continue
+        if source is not None:
+            for i in range(max(1, int(retries))):
+                try:
+                    with ctx.expect_page(timeout=8000) as pinfo:
+                        source.evaluate("() => window.open('about:blank', '_blank')")
+                    np = pinfo.value
+                    if acc:
+                        log(acc, "已在同窗口新开标签页恢复抢单（与咨询消息页并列）")
+                    return np
+                except Exception:
+                    if i < int(retries) - 1:
+                        time.sleep(0.4 * (i + 1))
+        # window.open 全部失败才退回 new_page（可能新窗口，但至少能恢复抢单，不中断守护）
+        if acc:
+            log(acc, "window.open 开新标签页失败，回退 new_page（可能出现独立窗口）", "warn")
+
     # 只新建，绝不回退复用 pages[0]（那可能是用户正在看的会话页）
     for i in range(max(1, int(retries))):
         try:
@@ -5083,7 +5132,7 @@ def run_account(key, cfg, stop_event, headless=False):
                                     vpv = acc.get("_viewport") or default_viewport_size()
                                     # 只复用空白标签页，没有就新建一个——
                                     # 绝不复用用户正在看的页面，否则会把用户页面导航走。
-                                    newpage = pick_blank_or_new_page(ctx)
+                                    newpage = pick_blank_or_new_page(ctx, acc=acc)
                                     if newpage is None:
                                         # V-0.0.54：浏览器刚忙 / 窗口重建时 new_page 会偶发失败。
                                         # 绝不抛异常中断守护，也绝不回退复用用户会话页；
