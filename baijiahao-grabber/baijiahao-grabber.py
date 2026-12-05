@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.17"
+VERSION = "0.0.18"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -632,6 +632,10 @@ JS_CORE = r"""
   // 统计快照写到这里；人工介入的非抢单标签页没有抢单 iframe，收不到 postMessage，
   // 通过 localStorage 的 storage 事件读这个快照，保持"运行中"并同步统计信息。
   const PANEL_SYNC_KEY = '__BJH_PANEL_SYNC__';
+  // V-0.0.18：助手启用态持久标记（无超时）。面板"运行中/已停止"只认它——
+  // 助手启停是用户意图，绝不能被"快照过期/owner 切换"等技术性事件覆盖。
+  // 只要用户没点"结束"，这里恒为 '1'，所有标签页面板一律显示"运行中"。
+  const ASSISTANT_ON_KEY = '__BJH_ASSISTANT_ON__';
   let _lastSaveAt = 0;
   function saveState() {
     try {
@@ -1163,6 +1167,8 @@ JS_CORE = r"""
     state.panelOn = true;
     state.running = true;
     state.yielded = false;
+    // V-0.0.18：写持久启用标记，所有标签页面板据此显示"运行中"（无超时）
+    try { localStorage.setItem(ASSISTANT_ON_KEY, '1'); } catch (e) {}
     // 夺取调度权（同源只允许一个实例刷新/扫描）
     claimSched();
     // 已恢复的历史统计（同一 runId）保留原 startAt，"已运行 N 分钟"不因重注入归零
@@ -1183,6 +1189,8 @@ JS_CORE = r"""
     if (!state.panelOn && !state.running) return;
     state.panelOn = false;
     state.running = false;
+    // V-0.0.18：写持久停用标记，所有标签页面板立即显示"已停止"
+    try { localStorage.setItem(ASSISTANT_ON_KEY, '0'); } catch (e) {}
     clearTimeout(state.refreshTimer);
     clearTimeout(state.scanTimer);
     clearTimeout(state.grabDebounce);
@@ -2166,11 +2174,22 @@ TOP_PANEL_JS = r"""
                                        leftSec: Math.max(0, Math.round((ann.deadline - Date.now()) / 1000)) });
 
   // V-0.0.16：把面板渲染抽成独立函数，供 iframe 实时推送 + 跨标签页共享快照共用。
+  // V-0.0.18：助手启用态唯一权威来源 = 持久标记（无超时）。
+  // '0' = 用户主动点过"结束" → 已停止；其余（'1' 或不存在）→ 运行中。
+  // 这样非抢单页面板即使快照过期/缺失，也绝不误报"已停止"。
+  const ASSISTANT_ON_KEY = '__BJH_ASSISTANT_ON__';
+  function assistantOn() {
+    try { return localStorage.getItem(ASSISTANT_ON_KEY) !== '0'; } catch (e) { return true; }
+  }
+
   function renderPanelState(st) {
     const s = $('bjhGState'), dot = $('bjhGDot');
-    // 面板主状态看 panelActive（助手启用态），不受"让出刷新调度权"影响。
-    // 老版本快照没有 panelActive 时回退到 running，保持兼容。
-    const panelActive = (typeof st.panelActive === 'boolean') ? st.panelActive : !!st.running;
+    // V-0.0.18：面板主状态 = 持久启用标记 AND 状态快照，二者都不"停止"才算运行。
+    // 用户主动结束 → 持久标记 '0' → 强制"已停止"（最高优先级，防快照残留）；
+    // 否则快照 panelActive/running 任一为 true 即"运行中"（快照过期也不误停）。
+    const on = assistantOn();
+    const snapActive = (typeof st.panelActive === 'boolean') ? st.panelActive : !!st.running;
+    const panelActive = on && snapActive;
     s.textContent = panelActive ? '运行中' : '已停止';
     if (st.panelFromShared) s.title = '助手运行中，本页为人工操作页；刷新任务由抢单标签页执行，统计信息实时同步';
     else s.removeAttribute('title');
@@ -2273,23 +2292,40 @@ TOP_PANEL_JS = r"""
     // 本页抢单 iframe 最近 6 秒有实时推送 → 它是抢单页，不要被共享快照覆盖
     if (Date.now() - window.__bjhFrameStateAt < 6000) return;
     let snap = null;
-    try { snap = JSON.parse(localStorage.getItem(PANEL_SYNC_KEY) || 'null'); } catch (e) { return; }
-    if (!snap || typeof snap.at !== 'number') return;
-    // 快照超过 30 秒没更新 = owner 已停/快照陈旧，不再当作"运行中"展示
-    if (Date.now() - snap.at > 30000) return;
-    // 账号类型必须与本账号一致，避免两账号（不同浏览器 profile 各自隔离，
-    // 但同源策略下仍加一道保险）串台
+    try { snap = JSON.parse(localStorage.getItem(PANEL_SYNC_KEY) || 'null'); } catch (e) { snap = null; }
+    // V-0.0.18 关键修复：快照缺失/过期【不再】导致面板显示"已停止"。
+    // 面板运行态只认持久标记 assistantOn()（用户没点结束=运行中）。
+    // 快照仅提供统计数字；陈旧快照统计保留上次值，但绝不触发"已停止"。
+    const stale = !snap || (typeof snap.at !== 'number') || (Date.now() - snap.at > 30000);
     const accNow = accType();
-    if (snap.accountType && accNow && String(snap.accountType) !== String(accNow)) return;
+    const crossAccount = snap && snap.accountType && accNow && String(snap.accountType) !== String(accNow);
+    if (!snap || crossAccount) {
+      // 无快照/串台：只按持久标记刷新状态显示，统计保持原样。
+      renderPanelState({ panelActive: assistantOn(), stats: {}, cfg: {}, antiCrawl: {},
+                         panelFromShared: true });
+      return;
+    }
+    // 快照在（哪怕过期）：panelActive 恒取持久标记，统计用快照（过期也显示，总比归零好）
     renderPanelState(Object.assign({}, snap, { panelFromShared: true,
-      running: !!snap.panelActive, panelActive: !!snap.panelActive }));
+      panelActive: assistantOn(), running: assistantOn(), stale: stale }));
   }
 
   // 本标签页不写 PANEL_SYNC_KEY（写入只在抢单 frame 里），所以 storage 事件
   // 只会在别的抢单标签页写入时触发；定时轮询兜底覆盖事件丢失/初始化时序。
   window.addEventListener('storage', (e) => {
-    if (!e || e.key !== PANEL_SYNC_KEY) return;
-    renderFromShared();
+    if (!e) return;
+    // V-0.0.18：用户点"结束/开始"写的持久标记变化 → 立即刷新面板状态
+    if (e.key === ASSISTANT_ON_KEY) {
+      const on = e.newValue !== '0';
+      const s = $('bjhGState'), dot = $('bjhGDot');
+      if (s) s.textContent = on ? '运行中' : '已停止';
+      if (dot) dot.classList.toggle('on', on);
+      const bs = $('bjhGStart'), be = $('bjhGEnd');
+      if (bs) bs.style.opacity = on ? '1' : '0.5';
+      if (be) be.style.opacity = on ? '0.5' : '1';
+      return;
+    }
+    if (e.key === PANEL_SYNC_KEY) renderFromShared();
   });
   setInterval(renderFromShared, 2000);
   setTimeout(renderFromShared, 400);
@@ -3545,11 +3581,42 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
 
         changed = 0
 
+        # V-0.0.18：CDP 最大化所有窗口（Chrome）——真正设置 maximized 状态，
+        # 且不抢焦点（ unlike Win32 ShowWindow 会置前窗口）。守护期也用这条路。
+        # 这是"新 tab 打开后必须最大化"的关键：SetWindowPos 只铺几何不设最大化态。
+        cdp_max_done = False
+        try:
+            if acc.get("_browser", "chrome") != "firefox":
+                seen = set()
+                for pg in ctx.pages:
+                    try:
+                        if pg.is_closed():
+                            continue
+                        ses = ctx.new_cdp_session(pg)
+                        info = ses.send("Browser.getWindowForTarget")
+                        wid = info.get("windowId") if isinstance(info, dict) else None
+                        if not wid or wid in seen:
+                            continue
+                        seen.add(wid)
+                        bounds = ses.send("Browser.getWindowBounds", {"windowId": wid})
+                        cur_state = (bounds.get("bounds") or {}).get("windowState")
+                        if cur_state != "maximized":
+                            ses.send("Browser.setWindowBounds", {
+                                "windowId": wid, "bounds": {"windowState": "maximized"}})
+                            changed += 1
+                        cdp_max_done = True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
         # ② 窗口几何（幂等关键）：
         #   真正最大化的窗口，GetWindowRect 会含 ±8px 阴影边框（如 -8,-8,1374,728），
         #   若拿它和工作区逐像素比会永远判成"偏离"→ 每轮反复 MoveWindow → 窗口抖动。
         #   所以：IsZoomed=True 的窗口直接跳过（真最大化本身已铺满工作区）；
         #   只有【未最大化且明显偏离】才 ShowWindow(SW_MAXIMIZE) 铺满。
+        #   V-0.0.18：CDP 已把 Chrome 窗口设最大化后，Win32 这边通常 IsZoomed=True
+        #   会跳过；Firefox 无 CDP，仍在下面用 ShowWindow(SW_MAXIMIZE) 真最大化。
         for h in hwnds:
             try:
                 if u.IsZoomed(h):
@@ -3561,10 +3628,14 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
                 if force or off:
                     if activate:
                         u.ShowWindow(h, 3)   # SW_MAXIMIZE：真最大化（会置前，仅启动用）
+                    elif acc.get("_browser", "chrome") == "firefox":
+                        # V-0.0.18：Firefox 无 CDP，守护期也要【真最大化】，
+                        # 否则新 tab 只铺几何不设最大化态 → 用户看到"缩小/未全屏"。
+                        # ShowWindow(SW_MAXIMIZE) 会置前，随后由调用方的焦点保护归位。
+                        u.ShowWindow(h, 3)
+                        changed += 1
                     else:
-                        # V-0.0.15：守护期铺满但【绝不置前/激活窗口】，
-                        # 否则会抢走人工在咨询消息 tab 的焦点。
-                        # SWP_NOACTIVATE(0x0010)|SWP_NOZORDER(0x0004)：改几何不改焦点/Z序。
+                        # Chrome 走 CDP（上面）已真最大化；这里仅补几何，NOACTIVATE。
                         u.SetWindowPos(h, 0, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, 0x0014)
                     changed += 1
             except Exception:
@@ -3592,16 +3663,39 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
                 pass
 
         # ④ set_viewport_size 会取消窗口 maximization → 重新铺满恢复。
-        #   V-0.0.15：守护期同样【绝不激活窗口】，避免抢走人工 tab 焦点。
+        #   V-0.0.18：Chrome 用 CDP 恢复 maximized（不抢焦点）；Firefox 用
+        #   ShowWindow(SW_MAXIMIZE) 真最大化；都不行才 SetWindowPos 铺几何兜底。
         if viewport_touched and hwnds:
-            for h in hwnds:
+            restored = False
+            if acc.get("_browser", "chrome") != "firefox":
                 try:
-                    if activate:
-                        u.ShowWindow(h, 3)
-                    else:
-                        u.SetWindowPos(h, 0, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, 0x0014)
+                    seen = set()
+                    for pg in ctx.pages:
+                        try:
+                            if pg.is_closed():
+                                continue
+                            ses = ctx.new_cdp_session(pg)
+                            info = ses.send("Browser.getWindowForTarget")
+                            wid = info.get("windowId") if isinstance(info, dict) else None
+                            if not wid or wid in seen:
+                                continue
+                            seen.add(wid)
+                            ses.send("Browser.setWindowBounds", {
+                                "windowId": wid, "bounds": {"windowState": "maximized"}})
+                            restored = True
+                        except Exception:
+                            continue
                 except Exception:
                     pass
+            if not restored:
+                for h in hwnds:
+                    try:
+                        if activate or acc.get("_browser", "chrome") == "firefox":
+                            u.ShowWindow(h, 3)
+                        else:
+                            u.SetWindowPos(h, 0, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, 0x0014)
+                    except Exception:
+                        pass
 
         if changed and not quiet:
             log(acc, f"🖥 已校准 {changed} 处窗口/视口为全屏铺满"
