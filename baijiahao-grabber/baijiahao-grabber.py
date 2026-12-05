@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.13"
+VERSION = "0.0.14"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3419,24 +3419,22 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
 
         changed = 0
 
-        # ② 窗口几何：偏离工作区才铺满（幂等，正常时零动作）
-        need_move = []
+        # ② 窗口几何（幂等关键）：
+        #   真正最大化的窗口，GetWindowRect 会含 ±8px 阴影边框（如 -8,-8,1374,728），
+        #   若拿它和工作区逐像素比会永远判成"偏离"→ 每轮反复 MoveWindow → 窗口抖动。
+        #   所以：IsZoomed=True 的窗口直接跳过（真最大化本身已铺满工作区）；
+        #   只有【未最大化且明显偏离】才 ShowWindow(SW_MAXIMIZE) 铺满。
         for h in hwnds:
             try:
+                if u.IsZoomed(h):
+                    continue   # 已真正最大化 = 已铺满，零动作
                 r = wintypes.RECT()
                 u.GetWindowRect(h, ctypes.byref(r))
-                off = (abs(r.left - wa_l) > 4 or abs(r.top - wa_t) > 4
-                       or abs(r.right - wa_r) > 4 or abs(r.bottom - wa_b) > 4)
+                off = (abs(r.left - wa_l) > 12 or abs(r.top - wa_t) > 12
+                       or abs(r.right - wa_r) > 12 or abs(r.bottom - wa_b) > 12)
                 if force or off:
-                    if not u.IsZoomed(h):
-                        u.ShowWindow(h, 3)   # SW_MAXIMIZE：真正最大化状态
-                    need_move.append(h)
-            except Exception:
-                pass
-        for h in need_move:
-            try:
-                u.MoveWindow(h, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, True)
-                changed += 1
+                    u.ShowWindow(h, 3)   # SW_MAXIMIZE：真最大化，覆盖工作区
+                    changed += 1
             except Exception:
                 pass
 
@@ -3450,8 +3448,8 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
                     continue
                 g = pg.evaluate(
                     "() => ({w: window.innerWidth||0, h: window.innerHeight||0})")
-                if (abs(int(g.get("w") or 0) - target_w) > 4
-                        or abs(int(g.get("h") or 0) - target_h) > 4):
+                if (abs(int(g.get("w") or 0) - target_w) > 12
+                        or abs(int(g.get("h") or 0) - target_h) > 12):
                     pg.set_viewport_size({"width": target_w, "height": target_h})
                     changed += 1
                     viewport_touched = True
@@ -3461,11 +3459,12 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
             except Exception:
                 pass
 
-        # ④ set_viewport_size 会取消窗口最大化 → 再 MoveWindow 精确铺满一次
+        # ④ set_viewport_size 会取消窗口 maximization → 重新 ShowWindow(SW_MAXIMIZE)
+        #   恢复真最大化（不要 MoveWindow：那会把窗口变成非最大化态、下轮又判偏离）。
         if viewport_touched and hwnds:
             for h in hwnds:
                 try:
-                    u.MoveWindow(h, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, True)
+                    u.ShowWindow(h, 3)
                 except Exception:
                     pass
 
