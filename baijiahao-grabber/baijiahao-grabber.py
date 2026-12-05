@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.8"
+VERSION = "0.0.9"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -178,6 +178,18 @@ JS_CORE = r"""
     pauseMaxMs: 4000,
     restVoiceText: '已进入反爬保护休息，几分钟后自动恢复抢单，请稍候。',
     resumeVoiceText: '休息结束，已恢复自动抢单。',
+    // ★ V-0.0.9 自适应降速（识别异常 → 分级降速 → 平滑恢复，防封禁）
+    // adaptiveEnabled：总开关，开启后异常信号会按等级拉大刷新间隔/停顿。
+    // degradeLevelMs：每升一级，在基础间隔上额外叠加的毫秒数（L1/L2/L3）。
+    //   实际间隔 = 基础间隔(5~9s) + 每次停顿(1~4s) + 当前等级额外延迟。
+    // recoverAfterN：连续 N 次"干净刷新"没有新异常信号 → 自动降一级（平滑恢复）。
+    // signalCooldownMs：同类异常信号的冷却，避免一次异常被反复计数打满等级。
+    // riskEscalateTo：Python 上报的强风控词（封禁/访问频繁）直接跳到该等级。
+    adaptiveEnabled: true,
+    degradeLevelMs: [0, 4000, 9000, 18000],
+    recoverAfterN: 8,
+    signalCooldownMs: 60000,
+    riskEscalateTo: 3,
     // 空状态低频探测：默认关闭（用户要求一直刷新抢单，不降频）。
     // 如需恢复降频避免风控，可把 probeEnabled 设为 true。
     probeEnabled: false,
@@ -566,6 +578,11 @@ JS_CORE = r"""
     refreshStreak: 0,        // 自上次长休息以来已刷新的次数
     resting: false,          // 是否处于长休息中
     restUntil: 0,            // 本次长休息结束时刻（Date.now() 毫秒）
+    // V-0.0.9 自适应降速：异常等级 0~3 + 平滑恢复计数 + 信号冷却表
+    degradeLevel: 0,         // 当前降速等级 0=正常 1=轻度 2=中度 3=重度
+    cleanStreak: 0,          // 连续"干净刷新"次数（达到 recoverAfterN 降一级）
+    lastSignalAt: {},        // {信号类型: 时间戳}，同类信号冷却用
+    lastDegradeLog: 0,       // 等级变化日志节流
     // attempts=点击过多少次抢单按钮；grabs=经会话页确认后真正抢到的单数
     stats: { refresh: 0, found: 0, attempts: 0, grabs: 0, scan: 0, startAt: 0 },
     logs: [], lastGrabAt: 0, busy: false, seen: new Map(),
@@ -720,6 +737,9 @@ JS_CORE = r"""
         state.lastCaptchaPauseLog = Date.now();
         log('验证码处理中，刷新已暂停（通过后自动继续）', 'info');
       }
+      // V-0.0.9：验证码是平台明确的"人机挑战"信号 → 轻度降速，
+      // 通过后靠连续干净刷新平滑恢复。
+      signalAnomaly('captcha', 1);
       return;
     }
     // ★ 刷新频率硬闸门（V-0.0.52）
@@ -739,6 +759,8 @@ JS_CORE = r"""
           log('⏱ 刷新已按最小间隔节流（距上次真实刷新 ' + Math.round(gap) + 'ms < '
               + minMs + 'ms，检测到并发刷新请求）', 'info');
         }
+        // V-0.0.9：并发刷新=多个调度器叠加的平台异常信号 → 轻度降速
+        signalAnomaly('burst', 1);
         return;
       }
     }
@@ -778,11 +800,15 @@ JS_CORE = r"""
               // 不再等下一拍固定轮询。React 渲染新题目需约 120ms，
               // tryGrab 靠 signature 去重防重复点击，多扫不误抢。
               scheduleScanAfterRefresh();
+              // V-0.0.9：真实刷新成功 = 一次"干净刷新"，累积到阈值自动降速等级 -1
+              noteCleanRefresh();
             }
             if (!ok && (!state.lastTopRefreshWarn || Date.now() - state.lastTopRefreshWarn > 30000)) {
               state.lastTopRefreshWarn = Date.now();
               log('未找到「刷新」按钮，请检查页面', 'warn');
             }
+            // V-0.0.9：刷新按钮找不到 = 页面结构异常/被风控简化 → 中度降速
+            if (ok === false) signalAnomaly('no-refresh-btn', 2);
           }).catch(() => {});
         }
         return;
@@ -792,10 +818,12 @@ JS_CORE = r"""
     const btn = findRefreshButton();
     if (btn) {
       clickEl(btn);
+      noteCleanRefresh();   // V-0.0.9：降级路径点击成功也算一次干净刷新
     } else if (!bindingTried && (!state.lastTopRefreshWarn || Date.now() - state.lastTopRefreshWarn > 30000)) {
       state.lastTopRefreshWarn = Date.now();
       log('未找到「刷新」按钮，请检查关键词配置', 'warn');
     }
+    if (!btn) signalAnomaly('no-refresh-btn', 2);   // V-0.0.9
   }
 
   function tryGrab(manual) {
@@ -894,6 +922,60 @@ JS_CORE = r"""
     const max = Math.max(min, cfg.refreshMaxMs);
     return { min, max };
   }
+
+  /* ===== V-0.0.9 自适应降速：异常信号 → 分级降速 → 平滑恢复 =====
+   * 设计目标：宁可慢一点，也不把账号刷进封禁名单。
+   *   signalAnomaly(kind, level)  上报一次异常，按等级拉大间隔
+   *   noteCleanRefresh()          一次"干净刷新"，连续 N 次自动降一级恢复
+   *   同类信号有冷却，避免一次异常被反复计数瞬间打满等级。
+   */
+  function _degradeExtraMs() {
+    if (!cfg.adaptiveEnabled) return 0;
+    const arr = Array.isArray(cfg.degradeLevelMs) ? cfg.degradeLevelMs : [0, 4000, 9000, 18000];
+    const lv = Math.max(0, Math.min(state.degradeLevel || 0, arr.length - 1));
+    return Math.max(0, Number(arr[lv]) || 0);
+  }
+  function signalAnomaly(kind, level) {
+    if (!cfg.adaptiveEnabled || !state.running) return;
+    const now = Date.now();
+    const cd = Math.max(0, Number(cfg.signalCooldownMs) || 60000);
+    const last = state.lastSignalAt[kind] || 0;
+    // 同类异常冷却期内不重复升级（强风控 risk 不走这里，直接 escalate）
+    if (kind !== 'risk' && last && now - last < cd) return;
+    state.lastSignalAt[kind] = now;
+    const want = Math.max(1, Math.min(3, Number(level) || 1));
+    const prev = state.degradeLevel || 0;
+    state.degradeLevel = Math.min(3, Math.max(prev, want));
+    state.cleanStreak = 0;   // 有新异常 → 恢复进度清零
+    if (state.degradeLevel !== prev) {
+      const extra = _degradeExtraMs();
+      log(`⚠ 检测到异常「${kind}」，自动降速 L${state.degradeLevel}`
+          + `（刷新间隔额外 +${Math.round(extra / 1000)} 秒，异常消失后会逐步恢复）`, 'warn');
+      renderStats();
+    }
+  }
+  // Python 侧上报信号：kind=具体信号名，level=等级（1轻度/2中度/3重度）。
+  // 强风控词(soft-risk)用 3；验证码(captcha-py)用 1。不传 level 时默认按重度。
+  window.__bjhSignalRisk = (kind, level) => {
+    if (!state.running) return false;
+    const lv = (kind === 'captcha-py') ? 1
+      : Math.max(1, Math.min(3, Number(level) || Number(cfg.riskEscalateTo) || 3));
+    signalAnomaly(kind || 'risk', lv);
+    return true;
+  };
+  function noteCleanRefresh() {
+    if (!cfg.adaptiveEnabled || !state.degradeLevel) return;
+    state.cleanStreak = (state.cleanStreak || 0) + 1;
+    const need = Math.max(1, Number(cfg.recoverAfterN) || 8);
+    if (state.cleanStreak >= need) {
+      const prev = state.degradeLevel;
+      state.degradeLevel = Math.max(0, prev - 1);
+      state.cleanStreak = 0;
+      log(`✅ 连续 ${need} 次刷新正常，降速等级 L${prev} → L${state.degradeLevel}`
+          + (state.degradeLevel === 0 ? '（已恢复正常间隔）' : '（继续观察）'), 'ok');
+      renderStats();
+    }
+  }
   // ★ V-0.0.7 反爬：进入一次长休息（连续刷新达到 restEveryN 次后调用）。
   function beginRest(reason) {
     const rMin = Math.max(1000, Number(cfg.restMinMs) || 120000);
@@ -941,6 +1023,10 @@ JS_CORE = r"""
       state.refreshStreak = 0;
       state.lastRestLog = 0;
       state.restReason = '';
+      // V-0.0.9：长休息是"强制冷静期"，结束后降速等级清零、从头观察，
+      // 避免休息前的高等级带进新一轮导致长期慢速。
+      state.degradeLevel = 0;
+      state.cleanStreak = 0;
       log('✅ 反爬休息结束，已恢复自动刷新', 'ok');
       announceNotice(cfg.resumeVoiceText || '休息结束，已恢复自动抢单。');
     }
@@ -972,6 +1058,11 @@ JS_CORE = r"""
       const pMin = Math.max(0, Number(cfg.pauseMinMs) || 0);
       const pMax = Math.max(pMin, Number(cfg.pauseMaxMs) || pMin);
       delay += pMin + Math.random() * Math.max(0, pMax - pMin);
+    }
+    // ★ V-0.0.9：叠加自适应降速等级额外延迟 + 该等级的随机抖动（避免机械式节奏）
+    const _extra = _degradeExtraMs();
+    if (_extra > 0) {
+      delay += _extra * (0.8 + Math.random() * 0.4);
     }
     // 记录下次刷新的预定时刻：抢单扫描调度据此在刷新落地瞬间补一次扫描，
     // 这样「刷新次数」与「扫描节奏」的关系明确可解释（刷新N次≈至少N次有效扫描）。
@@ -1324,7 +1415,11 @@ JS_CORE = r"""
                        restUntil: state.restUntil || 0,
                        restLeftMs: state.resting ? Math.max(0, state.restUntil - Date.now()) : 0,
                        streak: state.refreshStreak || 0,
-                       everyN: Math.max(1, Number(cfg.restEveryN) || 10) }
+                       everyN: Math.max(1, Number(cfg.restEveryN) || 10),
+                       // V-0.0.9 自适应降速等级
+                       degradeLevel: state.degradeLevel || 0,
+                       cleanStreak: state.cleanStreak || 0,
+                       recoverAfterN: Math.max(1, Number(cfg.recoverAfterN) || 8) }
         }
       }, '*');
     } catch (e) {}
@@ -1351,10 +1446,14 @@ JS_CORE = r"""
         : '播报 <b>已关闭</b>';
       // V-0.0.7 反爬状态：休息中显示倒计时，否则显示距下次长休息还差几次刷新
       const everyN = Math.max(1, Number(cfg.restEveryN) || 10);
+      // V-0.0.9：降速等级（L0 正常 / L1~L3 降速中，附恢复进度）
+      const lv = state.degradeLevel || 0;
+      const lvTxt = lv === 0 ? '正常'
+        : `L${lv} 降速中(${Math.round(_degradeExtraMs() / 1000)}s) · 恢复 ${state.cleanStreak || 0}/${cfg.recoverAfterN || 8}`;
       const antiIv = !cfg.antiCrawlEnabled ? ''
         : state.resting
           ? `🛡 <b style="color:#e67e22">反爬休息中</b> · 剩余 <b>${Math.ceil(Math.max(0, state.restUntil - Date.now()) / 1000)}</b> 秒 · 期间不刷新`
-          : `🛡 反爬保护 · 已刷 <b>${state.refreshStreak || 0}/${everyN}</b> 次（下限 ${cfg.refreshFloorMs}ms，每次后停顿）`;
+          : `🛡 反爬保护 · 已刷 <b>${state.refreshStreak || 0}/${everyN}</b> 次 · 状态 <b style="color:${lv ? '#e67e22' : '#2e7d32'}">${lvTxt}</b>`;
       // 扫描频率（次/秒）：比累计次数更能说明"扫得密不密"。
       // 累计「扫描」数与「刷新」数本来就不是同一量纲（刷新=重新拉列表，
       // 扫描=在当前列表里找抢单按钮），直接并列会让人误以为两个数该相等。
@@ -1981,10 +2080,13 @@ TOP_PANEL_JS = r"""
     // V-0.0.7 反爬状态：休息中显示倒计时，否则显示距下次长休息还差几次刷新
     const ac = st.antiCrawl || {};
     const acEveryN = Math.max(1, Number(ac.everyN) || 10);
+    const acLv = Number(ac.degradeLevel) || 0;
+    const acLvTxt = acLv === 0 ? '正常'
+      : `L${acLv} 降速中 · 恢复 ${Number(ac.cleanStreak) || 0}/${Number(ac.recoverAfterN) || 8}`;
     const antiIvTop = !ac.enabled ? ''
       : ac.resting
         ? `🛡 <b style="color:#e67e22">反爬休息中</b> · 剩余 <b>${Math.ceil((Number(ac.restLeftMs) || 0) / 1000)}</b> 秒 · 期间不刷新`
-        : `🛡 反爬保护 · 已刷 <b>${Number(ac.streak) || 0}/${acEveryN}</b> 次`;
+        : `🛡 反爬保护 · 已刷 <b>${Number(ac.streak) || 0}/${acEveryN}</b> 次 · <b style="color:${acLv ? '#e67e22' : '#2e7d32'}">${acLvTxt}</b>`;
     $('bjhGStats').innerHTML =
       `<span title="刷新=真实点击刷新按钮的次数（间隔 ${cfgNow.refreshMinMs||4000}~${cfgNow.refreshMaxMs||8000}ms）">刷新 <b>${ss.refresh || 0}</b></span> · `
       + `<span title="扫描=每 ${scanIv2}ms 在当前列表里找一次可抢订单（${scanRate.toFixed(1)} 次/秒），比刷新密得多，属正常">扫描 <b>${scanRate.toFixed(1)}</b>次/秒</span> · `
@@ -4835,13 +4937,16 @@ def run_account(key, cfg, stop_event, headless=False):
                                     log(acc, "ℹ 当前咨询抢单页显示「题目已被抢光 / 暂无订单」，"
                                              "属于真实无单状态（非程序故障）。程序正按你的要求持续刷新抢单，"
                                              "一旦有新题目会立即抢单。")
-                                # ★ V-0.0.7 反爬：页面出现平台风控/封禁提示 → 强制长休息 + 语音提示。
-                                # 用强信号词（访问频繁/操作频繁/验证/封禁/限制），避免"暂无/抢光"等
-                                # 正常空状态误触发。冷却 5 分钟，避免同一提示反复触发。
-                                _risk_words = ('访问频繁', '操作频繁', '请求频繁', '过于频繁',
-                                               '系统繁忙', '请稍后再试', '已被限制', '封禁', '黑名单')
-                                _risk_hit = [k for k in _risk_words if k in idle]
-                                if _risk_hit and time.time() - last_risk_rest_at >= 300:
+                                # ★ V-0.0.9 风控词分级（V-0.0.7 长休息的细化）：
+                                #   强词（封禁/黑名单/已被限制）→ 强制长休息 2~5 分钟 + 语音
+                                #   中词（访问频繁/系统繁忙…）→ 自动降速到 L3，异常消失后平滑恢复
+                                # 都不把"暂无/抢光"当风控（那是真实无单）。强词冷却 5 分钟。
+                                _hard_words = ('已被限制', '封禁', '黑名单', '账号异常')
+                                _soft_words = ('访问频繁', '操作频繁', '请求频繁', '过于频繁',
+                                               '系统繁忙', '请稍后再试')
+                                _hard_hit = [k for k in _hard_words if k in idle]
+                                _soft_hit = [k for k in _soft_words if k in idle]
+                                if _hard_hit and time.time() - last_risk_rest_at >= 300:
                                     try:
                                         _forced = cur_fr.evaluate(
                                             "() => window.__bjhRiskRest ? window.__bjhRiskRest('平台风控提示') : false")
@@ -4849,8 +4954,16 @@ def run_account(key, cfg, stop_event, headless=False):
                                         _forced = False
                                     if _forced:
                                         last_risk_rest_at = time.time()
-                                        log(acc, "🛡 检测到平台风控/封禁提示（" + "/".join(_risk_hit)
+                                        log(acc, "🛡 检测到平台强风控/封禁提示（" + "/".join(_hard_hit)
                                                  + "），已强制进入反爬长休息并语音提示")
+                                elif _soft_hit:
+                                    # 中等风控词 → 降速 L3（JS 侧有 60 秒同类信号冷却，不会反复打满）
+                                    try:
+                                        cur_fr.evaluate("() => { if (window.__bjhSignalRisk) window.__bjhSignalRisk('soft-risk'); }")
+                                        log(acc, "⚠ 检测到平台限流提示（" + "/".join(_soft_hit)
+                                                 + "），已自动降速到重度等级，观察正常后逐步恢复")
+                                    except Exception:
+                                        pass
                                 for h in diag.get('hits', [])[:6]:
                                     log(acc, f"    候选: '{h.get('t')}' cls={h.get('cls')} 可见={h.get('vis')}")
                                 # 面板日志已通过 __bjhPanelLog 实时同步到后台（带时刻），
@@ -4882,6 +4995,12 @@ def run_account(key, cfg, stop_event, headless=False):
                             try:
                                 if captcha_solver.detect_captcha(t):
                                     log(acc, "检测到滑块验证码，尝试自动旋转通过…")
+                                    # V-0.0.9：验证码=平台人机挑战 → 上报轻度降速信号（双保险，
+                                    # JS 侧 captchaActive 也会报，同类信号 60 秒冷却不会叠加）
+                                    try:
+                                        t.evaluate("() => { if (window.__bjhSignalRisk) window.__bjhSignalRisk('captcha-py'); }")
+                                    except Exception:
+                                        pass
                                     dump_dir = os.path.join(
                                         os.environ.get("TEMP", "."), "bjh_captcha_dump", acc["key"])
                                     if captcha_solver.solve_rotation_captcha(
