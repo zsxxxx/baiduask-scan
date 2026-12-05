@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.12"
+VERSION = "0.0.13"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3372,6 +3372,112 @@ def maximize_and_fullscreen(ctx, acc):
         log(acc, f"最大化设置（可忽略）：{str(e)[:80]}")
 
 
+def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
+    """V-0.0.13 幂等守护：保证【所有浏览器窗口 + 所有 tab】始终全屏铺满工作区。
+
+    为什么需要它（用户 2026-12-06 反馈）：
+      maximize_and_fullscreen() 只在启动早期跑一次，那时页面多为 about:blank，
+      窗口标题/几何未稳定；之后无论「人工点开咨询消息新 tab」「抢单恢复新建 tab」
+      还是「点击菜单改变布局」，都没有再校准——表现为新 tab 没最大化、底部被
+      任务栏遮盖、咨询消息页看不到发送按钮。
+    本函数与 maximize_and_fullscreen 用同一套已验证有效的策略
+      （set_viewport_size 让 innerWidth 铺满 + Win32 MoveWindow 精确铺满工作区），
+      但做成【幂等】：几何已正确时不做任何动作，不抢焦点、不打断人工回复。
+      · force=True：启动时强制校准一次；
+      · 守护循环里每 3 秒调用：只在偏离工作区时才动手。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        wa_l, wa_t, wa_r, wa_b = get_work_area()
+        sw, sh = get_screen_size()
+        target_w = max(sw, wa_r - wa_l)
+
+        # ① 枚举本账号所有浏览器窗口（标题关键词与 maximize_and_fullscreen 一致）
+        hwnds = []
+
+        def cb(h, lparam):
+            if u.IsWindowVisible(h):
+                n = u.GetWindowTextLengthW(h)
+                if n > 0:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    u.GetWindowTextW(h, buf, n + 1)
+                    t = buf.value
+                    low = t.lower()
+                    if ("chrome" in low or "firefox" in low or "nightly" in low
+                            or "百度" in t or "百家号" in t
+                            or "咨询" in t or "抢单" in t or "接单" in t):
+                        hwnds.append(h)
+            return True
+
+        try:
+            u.EnumWindows(EnumWindowsProc(cb), 0)
+        except Exception:
+            pass
+
+        changed = 0
+
+        # ② 窗口几何：偏离工作区才铺满（幂等，正常时零动作）
+        need_move = []
+        for h in hwnds:
+            try:
+                r = wintypes.RECT()
+                u.GetWindowRect(h, ctypes.byref(r))
+                off = (abs(r.left - wa_l) > 4 or abs(r.top - wa_t) > 4
+                       or abs(r.right - wa_r) > 4 or abs(r.bottom - wa_b) > 4)
+                if force or off:
+                    if not u.IsZoomed(h):
+                        u.ShowWindow(h, 3)   # SW_MAXIMIZE：真正最大化状态
+                    need_move.append(h)
+            except Exception:
+                pass
+        for h in need_move:
+            try:
+                u.MoveWindow(h, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, True)
+                changed += 1
+            except Exception:
+                pass
+
+        # ③ 视口：所有 page 铺满工作区（目标视口取启动时校准值 acc["_viewport"]）
+        vp = acc.get("_viewport") or (target_w, max(400, (wa_b - wa_t) - 80))
+        target_h = int(vp[1])
+        viewport_touched = False
+        for pg in list(ctx.pages):
+            try:
+                if pg.is_closed():
+                    continue
+                g = pg.evaluate(
+                    "() => ({w: window.innerWidth||0, h: window.innerHeight||0})")
+                if (abs(int(g.get("w") or 0) - target_w) > 4
+                        or abs(int(g.get("h") or 0) - target_h) > 4):
+                    pg.set_viewport_size({"width": target_w, "height": target_h})
+                    changed += 1
+                    viewport_touched = True
+                # 锁定 100% 缩放（幂等）
+                pg.evaluate(
+                    "document.body.style.zoom='1';document.documentElement.style.zoom='1';")
+            except Exception:
+                pass
+
+        # ④ set_viewport_size 会取消窗口最大化 → 再 MoveWindow 精确铺满一次
+        if viewport_touched and hwnds:
+            for h in hwnds:
+                try:
+                    u.MoveWindow(h, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, True)
+                except Exception:
+                    pass
+
+        if changed and not quiet:
+            log(acc, f"🖥 已校准 {changed} 处窗口/视口为全屏铺满"
+                     f"（工作区 {wa_r - wa_l}×{wa_b - wa_t}，所有 tab 生效）")
+        return changed
+    except Exception as e:
+        log(acc, f"全屏守护（可忽略）：{str(e)[:80]}")
+        return 0
+
+
 def nav_click_text(ctx, kw, acc, exclude_hint=None, scope=None):
     """在所有 page/frame 中找文本为 kw 的可点击元素，用真实鼠标点击。
     返回是否点中。exclude_hint 用于日志区分是第几步。
@@ -4791,6 +4897,9 @@ def run_account(key, cfg, stop_event, headless=False):
             except Exception:
                 pass
             log(acc, "✔ 已启动自动刷新抢单；抢单面板在页面内，Alt+S 启停 / Alt+R 刷新 / Alt+G 抢单")
+            # V-0.0.13：抢单页就绪后强制校准一次全屏（启动时 about:blank 阶段的
+            # maximize_and_fullscreen 偏早，页面加载后窗口几何可能已变化）。
+            enforce_fullscreen_watchdog(ctx, acc, force=True)
 
             # 守护循环：iframe 重建则重新注入；检测并处理滑块验证码；给聊天页注入答题监听
             last_url = frame.url
@@ -4803,6 +4912,7 @@ def run_account(key, cfg, stop_event, headless=False):
             last_risk_rest_at = 0    # V-0.0.7 反爬：上次因风控强制休息的时刻（冷却用）
             grab_missing_since = 0   # 抢单页丢失起始时间（抢到单后跳到会话页时用）
             grab_restore_fail = 0    # 恢复抢单连续失败次数（退避用，避免疯狂开标签）
+            last_fs_check = 0        # V-0.0.13 全屏守护节流（每 3 秒校准所有窗口/tab）
             # 会话页确认：启动时已存在的会话页记为"已知"，避免把历史会话误算成刚抢到
             known_sessions = set()
             try:
@@ -4817,6 +4927,14 @@ def run_account(key, cfg, stop_event, headless=False):
                 # 各重检测项（面板4s/答题6s/诊断15s/验证码4s）仍有独立节流，
                 # 不会因主循环加快而成倍增加开销。
                 time.sleep(1)
+
+                # V-0.0.13：每 3 秒守护一次「所有浏览器窗口/tab 全屏铺满」。
+                # 覆盖：新弹出的会话页、抢单恢复的新 tab、点击菜单后布局变化、
+                # 以及启动时校准偏早（about:blank）导致未真正铺满的情形。
+                # 幂等：几何已正确时零动作，不抢焦点、不打扰人工回复。
+                if time.time() - last_fs_check >= 3:
+                    last_fs_check = time.time()
+                    enforce_fullscreen_watchdog(ctx, acc)
 
                 # V-0.0.56 性能：会话确认脚本只需注入【会话页】——它不是给抢单页用的。
                 # 原逻辑每轮对所有非空白页（含抢单页/中台页）evaluate，等于每秒若干次
@@ -4843,6 +4961,11 @@ def run_account(key, cfg, stop_event, headless=False):
                         sig = pg_url(pg) + '|' + str(getattr(pg, "guid", id(pg)))
                         if sig in known_sessions:
                             continue
+                        # V-0.0.13：人工点开/百度新开会话页 → 立即强制全屏铺满，
+                        # 保证咨询消息页完整展示、发送按钮可见（不等下个 3 秒周期）。
+                        # 无条件调用：守护函数幂等，已铺满时零动作；不依赖 availWidth
+                        # （DPI 虚拟化下它也报 1280，条件判断会漏触发）。
+                        enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True)
                         confirmed = None
                         for _retry in range(4):
                             try:
@@ -5256,6 +5379,8 @@ def run_account(key, cfg, stop_event, headless=False):
                                                     newpage.close()
                                                 except Exception:
                                                     pass
+                                            # V-0.0.13：新 tab 强制全屏铺满（新建窗口默认非最大化）
+                                            enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True)
                                             log(acc, f"✔ 新抢单标签页已就绪（{pg_url(_gp)[:70]}），"
                                                      "继续一轮一轮刷新抢题；人工咨询消息页保持独立，"
                                                      "可正常回复不受影响")
