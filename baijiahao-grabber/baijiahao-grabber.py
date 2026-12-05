@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.15"
+VERSION = "0.0.16"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -572,6 +572,12 @@ JS_CORE = r"""
   }
 
   const state = {
+    // V-0.0.16：面板运行态与刷新调度权解耦。
+    //   panelOn  = 用户意图/面板显示态（只有用户主动点"结束"才 false）。
+    //             所有标签页的面板都据此显示"运行中"，并持续同步统计信息。
+    //   running  = 本实例是否持有调度权并在执行刷新/扫描（owner 为 true）。
+    //             让位(yieldSched)只置 running=false 停任务，绝不改 panelOn。
+    panelOn: true,
     running: false, refreshTimer: null, scanTimer: null, grabDebounce: null,
     refreshScanTimer: null,  // V-0.0.55：刷新落地后的即时补扫 timer
     // V-0.0.7 反爬：连续刷新计数（用于每 N 次长休息）+ 休息状态
@@ -622,6 +628,10 @@ JS_CORE = r"""
   // 本次运行的 runId 恢复（跨程序重启不恢复，避免上一次运行的数字污染）。
   const STATE_KEY = '__BJH_STATE_PERSIST__';
   const LAST_REFRESH_KEY = '__BJH_LAST_REFRESH__';
+  // V-0.0.16：跨标签页面板状态广播键。owner（真正刷新的实例）把面板运行态 +
+  // 统计快照写到这里；人工介入的非抢单标签页没有抢单 iframe，收不到 postMessage，
+  // 通过 localStorage 的 storage 事件读这个快照，保持"运行中"并同步统计信息。
+  const PANEL_SYNC_KEY = '__BJH_PANEL_SYNC__';
   let _lastSaveAt = 0;
   function saveState() {
     try {
@@ -715,8 +725,13 @@ JS_CORE = r"""
     clearTimeout(state.scanTimer);
     clearTimeout(state.refreshScanTimer);
     clearTimeout(state.grabDebounce);
+    // V-0.0.16：让出【刷新调度权】≠ 停止【助手面板】。
+    // 旧逻辑这里把 state.running=false，导致人工介入的非抢单页面板显示"已停止"
+    // ——但其实助手一直在，只是刷新任务由另一个抢单 tab 承担。
+    // 现在只置 yielded=true 停掉本实例的刷新/扫描；面板运行态(panelOn)不变，
+    // 面板继续显示"运行中"并同步 owner 的统计。running 仅供本地调度闸门使用。
     state.running = false;
-    log('检测到更新的抢单实例，已自动让出刷新/扫描（避免重复刷新）', 'info');
+    log('本页已让出刷新调度（其它抢单标签页继续执行），助手保持运行并同步信息', 'info');
     renderState();
     // V-0.0.12：让位后保留看门狗。若持有 token 的 tab 被导航/关闭（心跳停止），
     // 本实例夺权并恢复调度——这是「抢单不中断」的关键兜底。
@@ -1142,8 +1157,12 @@ JS_CORE = r"""
     }, 110);
   }
   function start() {
-    if (state.running) return;
+    // V-0.0.16：闸门改用 panelOn（用户启停意图）。让位实例 running=false 但
+    // panelOn=true，看门狗复辟/用户主动开始时都能正常重新接管调度。
+    if (state.panelOn && state.running && isSchedOwner()) return;
+    state.panelOn = true;
     state.running = true;
+    state.yielded = false;
     // 夺取调度权（同源只允许一个实例刷新/扫描）
     claimSched();
     // 已恢复的历史统计（同一 runId）保留原 startAt，"已运行 N 分钟"不因重注入归零
@@ -1160,7 +1179,9 @@ JS_CORE = r"""
     renderState();
   }
   function stop() {
-    if (!state.running) return;
+    // V-0.0.16：只有用户主动点"结束"才停整个助手（panelOn=false）。
+    if (!state.panelOn && !state.running) return;
+    state.panelOn = false;
     state.running = false;
     clearTimeout(state.refreshTimer);
     clearTimeout(state.scanTimer);
@@ -1169,8 +1190,10 @@ JS_CORE = r"""
     state.scanTimer = null;
     log('■ 已停止');
     renderState();
+    // 主动停止要立刻广播给其它标签页，避免非抢单页面板仍显示"运行中"。
+    try { localStorage.removeItem(PANEL_SYNC_KEY); } catch (e) {}
   }
-  function toggle() { state.running ? stop() : start(); }
+  function toggle() { state.panelOn ? stop() : start(); }
 
   // 抢单扫描调度：递归 setTimeout，单一触发源
   function scheduleScan(delay) {
@@ -1387,9 +1410,10 @@ JS_CORE = r"""
         enabled: cfg.enabled, refreshMinMs: cfg.refreshMinMs, refreshMaxMs: cfg.refreshMaxMs,
         autoGrab: cfg.autoGrab, sound: cfg.sound, voice: cfg.voice
       })); } catch (e) {}
-      if (cfg.enabled && !state.running) start();
-      else if (!cfg.enabled && state.running) stop();
-      else if (state.running) scheduleRefresh();
+      // V-0.0.16：用户勾选"自动运行"= 开/关整个助手(panelOn)，不再被让位状态误判。
+      if (cfg.enabled && !state.panelOn) start();
+      else if (!cfg.enabled && state.panelOn) stop();
+      else if (state.panelOn && state.running && isSchedOwner()) scheduleRefresh();
     }
     ['bjhGEnabled', 'bjhGMinMs', 'bjhGMaxMs', 'bjhGAutoGrab', 'bjhGSound', 'bjhGVoice'].forEach(id => {
       const el = $(id);
@@ -1427,10 +1451,54 @@ JS_CORE = r"""
       };
     } catch (e) {}
     saveStateThrottled();
+
+    // V-0.0.16：只有持有调度权的抢单实例(panelOn && !yielded && isSchedOwner)
+    // 才把"面板运行态 + 统计"广播到同源 localStorage。人工介入的非抢单页没有
+    // 抢单 iframe，收不到本 frame 的 postMessage，靠 storage 事件读这里保持
+    // "运行中"并同步统计；非 owner 实例不写，避免用旧/空状态覆盖 owner 快照。
+    if (!state.yielded && isSchedOwner()) {
+      try {
+        const _st = window.__BJH_STATE_SNAP__ || {};
+        localStorage.setItem(PANEL_SYNC_KEY, JSON.stringify({
+          at: Date.now(),
+          runId: cfg.runId || '',
+          accountType: cfg.accountType || '',
+          // 面板显示态：始终"助手已启用"；只有用户主动点"结束"才 false。
+          panelActive: state.panelOn,
+          // 刷新任务执行态（仅供诊断/副标签，不决定面板主状态）。
+          refreshActive: state.running,
+          stats: _st.stats || {},
+          probeMode: state.probeMode,
+          grabbed: _st.grabbed || [],
+          typeStats: _st.typeStats || {},
+          bodyLen: _st.bodyLen || 0,
+          logs: _st.logs || [],
+          lastRefreshAgo: _st.lastRefreshAgo,
+          effMinMs: _st.effMinMs, effMaxMs: _st.effMaxMs,
+          cfg: { enabled: cfg.enabled, refreshMinMs: cfg.refreshMinMs, refreshMaxMs: cfg.refreshMaxMs,
+                 autoGrab: cfg.autoGrab, sound: cfg.sound, voice: cfg.voice, grabScanMs: cfg.grabScanMs,
+                 announceGapMs: cfg.announceGapMs, announceDurationMs: cfg.announceDurationMs,
+                 announceMsgText: cfg.announceMsgText, accountType: cfg.accountType,
+                 effMinMs: effectiveInterval().min, effMaxMs: effectiveInterval().max,
+                 antiCrawlEnabled: !!cfg.antiCrawlEnabled, restEveryN: cfg.restEveryN,
+                 refreshFloorMs: cfg.refreshFloorMs },
+          antiCrawl: { enabled: !!cfg.antiCrawlEnabled, resting: !!state.resting,
+                       restUntil: state.restUntil || 0,
+                       restLeftMs: state.resting ? Math.max(0, state.restUntil - Date.now()) : 0,
+                       streak: state.refreshStreak || 0,
+                       everyN: Math.max(1, Number(cfg.restEveryN) || 10),
+                       degradeLevel: state.degradeLevel || 0,
+                       cleanStreak: state.cleanStreak || 0,
+                       recoverAfterN: Math.max(1, Number(cfg.recoverAfterN) || 8) }
+        }));
+      } catch (e) {}
+    }
+
     try {
       window.top.postMessage({
         __bjhSource: 'grabber-frame',
         __bjhState: {
+          panelActive: state.panelOn,
           running: state.running,
           stats: { refresh: state.stats.refresh, found: state.stats.found,
                    attempts: state.stats.attempts, grabs: state.stats.grabs,
@@ -1469,8 +1537,9 @@ JS_CORE = r"""
     const s = document.getElementById('bjhGState');
     const d = document.getElementById('bjhGDot');
     if (s && d) {
-      s.textContent = state.running ? '运行中' : '已停止';
-      d.classList.toggle('on', state.running);
+      // V-0.0.16：面板主状态看 panelOn（助手启用态），不受"让出刷新调度权"影响。
+      s.textContent = state.panelOn ? '运行中' : '已停止';
+      d.classList.toggle('on', state.panelOn);
     }
     pushState();
   }
@@ -1556,8 +1625,8 @@ JS_CORE = r"""
     switch (d.__bjhCmd) {
       case 'ping': pushState(); break;
       case 'toggle': toggle(); break;
-      case 'start': if (!state.running) start(); break;
-      case 'stop': if (state.running) stop(); break;
+      case 'start': if (!state.panelOn) start(); break;
+      case 'stop': if (state.panelOn) stop(); break;
       case 'refresh': doRefresh(true); break;
       case 'grab': tryGrab(true); break;
       case 'setCfg':
@@ -1574,9 +1643,10 @@ JS_CORE = r"""
           enabled: cfg.enabled, refreshMinMs: cfg.refreshMinMs, refreshMaxMs: cfg.refreshMaxMs,
           autoGrab: cfg.autoGrab, sound: cfg.sound, voice: cfg.voice
         })); } catch (e2) {}
-        if (cfg.enabled && !state.running) start();
-        else if (!cfg.enabled && state.running) stop();
-        else if (state.running) scheduleRefresh();
+        // V-0.0.16：统一按 panelOn（助手启停意图）判断，让位状态不误触发。
+        if (cfg.enabled && !state.panelOn) start();
+        else if (!cfg.enabled && state.panelOn) stop();
+        else if (state.panelOn && state.running && isSchedOwner()) scheduleRefresh();
         break;
     }
     pushState();
@@ -2080,18 +2150,20 @@ TOP_PANEL_JS = r"""
                                        seq: ann.seq, kind: ann.kind,
                                        leftSec: Math.max(0, Math.round((ann.deadline - Date.now()) / 1000)) });
 
-  // 接收 iframe 推送的状态并渲染
-  window.addEventListener('message', (e) => {
-    const d = e.data;
-    if (!d || d.__bjhSource !== 'grabber-frame' || !d.__bjhState) return;
-    const st = d.__bjhState;
+  // V-0.0.16：把面板渲染抽成独立函数，供 iframe 实时推送 + 跨标签页共享快照共用。
+  function renderPanelState(st) {
     const s = $('bjhGState'), dot = $('bjhGDot');
-    s.textContent = st.running ? '运行中' : '已停止';
-    dot.classList.toggle('on', !!st.running);
+    // 面板主状态看 panelActive（助手启用态），不受"让出刷新调度权"影响。
+    // 老版本快照没有 panelActive 时回退到 running，保持兼容。
+    const panelActive = (typeof st.panelActive === 'boolean') ? st.panelActive : !!st.running;
+    s.textContent = panelActive ? '运行中' : '已停止';
+    if (st.panelFromShared) s.title = '助手运行中，本页为人工操作页；刷新任务由抢单标签页执行，统计信息实时同步';
+    else s.removeAttribute('title');
+    dot.classList.toggle('on', panelActive);
     // 控制按钮高亮：运行中标绿"开始"，停止中标灰"结束"（"暂停"始终可用）
     const bs = $('bjhGStart'), be = $('bjhGEnd');
-    if (bs) bs.style.opacity = st.running ? '1' : '0.5';
-    if (be) be.style.opacity = st.running ? '0.5' : '1';
+    if (bs) bs.style.opacity = panelActive ? '1' : '0.5';
+    if (be) be.style.opacity = panelActive ? '0.5' : '1';
     const mins = st.stats && st.stats.startAt
       ? Math.floor((Date.now() - st.stats.startAt) / 60000) : 0;
     const ss = st.stats || {};
@@ -2166,7 +2238,46 @@ TOP_PANEL_JS = r"""
       window.__bjhFloor = Math.max(1000, Number(st.cfg.refreshFloorMs) || 5000);
       window.__bjhAntiOn = !!st.cfg.antiCrawlEnabled;
     }
+  }
+
+  // V-0.0.16 跨标签页同步核心：
+  // 抢单 iframe 的实时状态 → 渲染 + 记录时间戳；
+  // 非抢单页（无抢单 iframe）→ 读 owner 写进 localStorage 的快照渲染。
+  // 用时间戳优先级保证：本页有实时状态时永远以实时为准，不被共享快照覆盖。
+  const PANEL_SYNC_KEY = '__BJH_PANEL_SYNC__';
+  window.__bjhFrameStateAt = 0;
+
+  window.addEventListener('message', (e) => {
+    const d = e.data;
+    if (!d || d.__bjhSource !== 'grabber-frame' || !d.__bjhState) return;
+    window.__bjhFrameStateAt = Date.now();
+    renderPanelState(d.__bjhState);
   });
+
+  function renderFromShared() {
+    // 本页抢单 iframe 最近 6 秒有实时推送 → 它是抢单页，不要被共享快照覆盖
+    if (Date.now() - window.__bjhFrameStateAt < 6000) return;
+    let snap = null;
+    try { snap = JSON.parse(localStorage.getItem(PANEL_SYNC_KEY) || 'null'); } catch (e) { return; }
+    if (!snap || typeof snap.at !== 'number') return;
+    // 快照超过 30 秒没更新 = owner 已停/快照陈旧，不再当作"运行中"展示
+    if (Date.now() - snap.at > 30000) return;
+    // 账号类型必须与本账号一致，避免两账号（不同浏览器 profile 各自隔离，
+    // 但同源策略下仍加一道保险）串台
+    const accNow = accType();
+    if (snap.accountType && accNow && String(snap.accountType) !== String(accNow)) return;
+    renderPanelState(Object.assign({}, snap, { panelFromShared: true,
+      running: !!snap.panelActive, panelActive: !!snap.panelActive }));
+  }
+
+  // 本标签页不写 PANEL_SYNC_KEY（写入只在抢单 frame 里），所以 storage 事件
+  // 只会在别的抢单标签页写入时触发；定时轮询兜底覆盖事件丢失/初始化时序。
+  window.addEventListener('storage', (e) => {
+    if (!e || e.key !== PANEL_SYNC_KEY) return;
+    renderFromShared();
+  });
+  setInterval(renderFromShared, 2000);
+  setTimeout(renderFromShared, 400);
 
   // 控件变化 → 通知 iframe；标记用户已改动，避免被状态回推覆盖
   function syncCfg() {
