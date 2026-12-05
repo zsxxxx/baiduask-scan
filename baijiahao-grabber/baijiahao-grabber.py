@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.18"
+VERSION = "0.0.19"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -2184,12 +2184,17 @@ TOP_PANEL_JS = r"""
 
   function renderPanelState(st) {
     const s = $('bjhGState'), dot = $('bjhGDot');
-    // V-0.0.18：面板主状态 = 持久启用标记 AND 状态快照，二者都不"停止"才算运行。
-    // 用户主动结束 → 持久标记 '0' → 强制"已停止"（最高优先级，防快照残留）；
-    // 否则快照 panelActive/running 任一为 true 即"运行中"（快照过期也不误停）。
-    const on = assistantOn();
-    const snapActive = (typeof st.panelActive === 'boolean') ? st.panelActive : !!st.running;
-    const panelActive = on && snapActive;
+    // V-0.0.19 根本性修复：面板"运行中/已停止"【唯一】由本地持久标记决定，
+    // 彻底不再与快照 panelActive/running 做 AND。
+    // 血泪教训（V-0.0.16/17/18 三轮无效的真因）：此前 on && snapActive，
+    // 人工介入非抢单页后，残留抢单 iframe 持续 postMessage 推 panelActive=false
+    // （让位实例/旧实例），snapActive=false → 面板误显示"已停止"；且这些持续
+    // message 不断刷新 __bjhFrameStateAt，使 renderFromShared() 被 6 秒保护永远
+    // 跳过，无法纠正。真实浏览器竞态取证已复现（标记=1+快照正确+推false→已停止）。
+    // 现在：只有用户主动点"结束"（标记='0'）才显示已停止；其余一律运行中。
+    // 快照/消息里的 panelActive/running 只代表【某 tab 的调度权】，不是助手启停意图，
+    // 绝不能决定面板状态 —— 否则必然出现"抢单页正常、人工页已停止"的分裂。
+    const panelActive = assistantOn();
     s.textContent = panelActive ? '运行中' : '已停止';
     if (st.panelFromShared) s.title = '助手运行中，本页为人工操作页；刷新任务由抢单标签页执行，统计信息实时同步';
     else s.removeAttribute('title');
@@ -2329,6 +2334,9 @@ TOP_PANEL_JS = r"""
   });
   setInterval(renderFromShared, 2000);
   setTimeout(renderFromShared, 400);
+  // V-0.0.19：注入即刻按持久标记刷一次状态，消除面板 HTML 默认"已停止"到
+  // renderFromShared 400ms 之间的闪烁；此后由 storage 事件 + message 持续保证。
+  renderPanelState({ panelFromShared: true });
 
   // 控件变化 → 通知 iframe；标记用户已改动，避免被状态回推覆盖
   function syncCfg() {
@@ -3581,32 +3589,36 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
 
         changed = 0
 
-        # V-0.0.18：CDP 最大化所有窗口（Chrome）——真正设置 maximized 状态，
+        # V-0.0.19 关键修复：CDP 最大化所有窗口（Chrome）——真正设置 maximized 状态，
         # 且不抢焦点（ unlike Win32 ShowWindow 会置前窗口）。守护期也用这条路。
-        # 这是"新 tab 打开后必须最大化"的关键：SetWindowPos 只铺几何不设最大化态。
+        # 真因（真实窗口取证）：人工新开/切换 tab 后 Win32 IsZoomed=False（窗口被还原成
+        # 1382x786 还原态），但 CDP getWindowBounds 的 windowState 仍滞后报 "maximized"，
+        # V-0.0.18 据此判断"已最大化"就不重设 → 窗口永远停在还原态（用户看到"缩小"）。
+        # 现在改以【Win32 IsZoomed】为真实判据：只要有一个窗口被还原，就对全部窗口
+        # 无条件 CDP setWindowBounds(maximized)（幂等，已最大化时重设无副作用/不抖动）。
         cdp_max_done = False
         try:
             if acc.get("_browser", "chrome") != "firefox":
-                seen = set()
-                for pg in ctx.pages:
-                    try:
-                        if pg.is_closed():
-                            continue
-                        ses = ctx.new_cdp_session(pg)
-                        info = ses.send("Browser.getWindowForTarget")
-                        wid = info.get("windowId") if isinstance(info, dict) else None
-                        if not wid or wid in seen:
-                            continue
-                        seen.add(wid)
-                        bounds = ses.send("Browser.getWindowBounds", {"windowId": wid})
-                        cur_state = (bounds.get("bounds") or {}).get("windowState")
-                        if cur_state != "maximized":
+                real_unmaxed = any((not u.IsZoomed(h)) for h in hwnds)
+                if real_unmaxed:
+                    seen = set()
+                    for pg in ctx.pages:
+                        try:
+                            if pg.is_closed():
+                                continue
+                            ses = ctx.new_cdp_session(pg)
+                            info = ses.send("Browser.getWindowForTarget")
+                            wid = info.get("windowId") if isinstance(info, dict) else None
+                            if not wid or wid in seen:
+                                continue
+                            seen.add(wid)
                             ses.send("Browser.setWindowBounds", {
                                 "windowId": wid, "bounds": {"windowState": "maximized"}})
-                            changed += 1
-                        cdp_max_done = True
-                    except Exception:
-                        continue
+                            cdp_max_done = True
+                        except Exception:
+                            continue
+                    if cdp_max_done:
+                        changed += 1
         except Exception:
             pass
 
@@ -3626,17 +3638,19 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
                 off = (abs(r.left - wa_l) > 12 or abs(r.top - wa_t) > 12
                        or abs(r.right - wa_r) > 12 or abs(r.bottom - wa_b) > 12)
                 if force or off:
-                    if activate:
-                        u.ShowWindow(h, 3)   # SW_MAXIMIZE：真最大化（会置前，仅启动用）
-                    elif acc.get("_browser", "chrome") == "firefox":
-                        # V-0.0.18：Firefox 无 CDP，守护期也要【真最大化】，
-                        # 否则新 tab 只铺几何不设最大化态 → 用户看到"缩小/未全屏"。
-                        # ShowWindow(SW_MAXIMIZE) 会置前，随后由调用方的焦点保护归位。
+                    if activate or acc.get("_browser", "chrome") == "firefox":
+                        # 启动 force / Firefox 无 CDP：直接 ShowWindow 真最大化。
+                        # V-0.0.19：Firefox 守护期也走这里（它没有 CDP 路），
+                        # ShowWindow(SW_MAXIMIZE) 会置前，随后由调用方焦点保护归位。
                         u.ShowWindow(h, 3)
-                        changed += 1
-                    else:
-                        # Chrome 走 CDP（上面）已真最大化；这里仅补几何，NOACTIVATE。
-                        u.SetWindowPos(h, 0, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, 0x0014)
+                    elif not cdp_max_done:
+                        # V-0.0.19：Chrome 守护期 CDP 最大化失败兜底。
+                        # 不再用 SetWindowPos 铺几何——那只会让窗口停在"还原态样式"
+                        # （边框/标题栏是还原态，用户看到"缩小"）；必须用 SW_MAXIMIZE
+                        # 设成真最大化。会置前，但这是 CDP 失效时的罕见兜底。
+                        u.ShowWindow(h, 3)
+                    # Chrome 且 CDP 已成功：步骤①已真最大化，这里零动作（不铺几何，
+                    # 避免把已最大化窗口又 SetWindowPos 成还原态）。
                     changed += 1
             except Exception:
                 pass
