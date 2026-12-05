@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.14"
+VERSION = "0.0.15"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3372,7 +3372,7 @@ def maximize_and_fullscreen(ctx, acc):
         log(acc, f"最大化设置（可忽略）：{str(e)[:80]}")
 
 
-def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
+def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=True):
     """V-0.0.13 幂等守护：保证【所有浏览器窗口 + 所有 tab】始终全屏铺满工作区。
 
     为什么需要它（用户 2026-12-06 反馈）：
@@ -3433,7 +3433,13 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
                 off = (abs(r.left - wa_l) > 12 or abs(r.top - wa_t) > 12
                        or abs(r.right - wa_r) > 12 or abs(r.bottom - wa_b) > 12)
                 if force or off:
-                    u.ShowWindow(h, 3)   # SW_MAXIMIZE：真最大化，覆盖工作区
+                    if activate:
+                        u.ShowWindow(h, 3)   # SW_MAXIMIZE：真最大化（会置前，仅启动用）
+                    else:
+                        # V-0.0.15：守护期铺满但【绝不置前/激活窗口】，
+                        # 否则会抢走人工在咨询消息 tab 的焦点。
+                        # SWP_NOACTIVATE(0x0010)|SWP_NOZORDER(0x0004)：改几何不改焦点/Z序。
+                        u.SetWindowPos(h, 0, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, 0x0014)
                     changed += 1
             except Exception:
                 pass
@@ -3459,12 +3465,15 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False):
             except Exception:
                 pass
 
-        # ④ set_viewport_size 会取消窗口 maximization → 重新 ShowWindow(SW_MAXIMIZE)
-        #   恢复真最大化（不要 MoveWindow：那会把窗口变成非最大化态、下轮又判偏离）。
+        # ④ set_viewport_size 会取消窗口 maximization → 重新铺满恢复。
+        #   V-0.0.15：守护期同样【绝不激活窗口】，避免抢走人工 tab 焦点。
         if viewport_touched and hwnds:
             for h in hwnds:
                 try:
-                    u.ShowWindow(h, 3)
+                    if activate:
+                        u.ShowWindow(h, 3)
+                    else:
+                        u.SetWindowPos(h, 0, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, 0x0014)
                 except Exception:
                     pass
 
@@ -4512,7 +4521,49 @@ def run_account(key, cfg, stop_event, headless=False):
             # V-0.0.7 反爬：Python 侧兜底硬下限（防旧 frame 绕过前端夹紧）。
             # 教育账号曾因 100~2000ms 高频刷新被封禁一天，这里对非手动刷新强制 >= 5 秒。
             _ANTI_CRAWL_FLOOR_MS = 5000
+
+            # V-0.0.15 焦点保护（用户 2026-12-06 反馈的核心问题）：
+            # Playwright 的 locator.click()/page.mouse.click() 是「真实鼠标点击」，
+            # 会【自动激活被点击的 tab】。抢单脚本每 5~9 秒真实点击一次「刷新」，
+            # 于是每次刷新都把抢单 tab 置前，抢走人工正在看的「咨询消息」tab 的焦点，
+            # 表现为「抢单助手一识别刷新就自动转到抢单 tab，无法在咨询消息页回复」。
+            # 办法：点击前记住当前有焦点、且不是抢单 tab 的「人工 tab」；
+            # 点击成功后用 bring_to_front() 把焦点还给人工 tab —— 抢单在后台静默刷新，
+            # 人工可一直停留在咨询消息页回复/操作，两个 tab 互不干扰。
+            _focus_guard = {"human": None}
+
+            def _capture_human_tab():
+                """点击前记录人工正在看的 tab（有焦点、非抢单 tab）。"""
+                try:
+                    for _pg in ctx.pages:
+                        if _pg is page or _pg.is_closed():
+                            continue
+                        try:
+                            if _pg.evaluate("() => !!(document.hasFocus && document.hasFocus())"):
+                                _focus_guard["human"] = _pg
+                                return _pg
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+                return None
+
+            def _give_focus_back():
+                """抢单真实点击后，把焦点还给人工 tab（若它还在）。"""
+                _h = _focus_guard.get("human")
+                if _h is None:
+                    return
+                try:
+                    if _h.is_closed():
+                        _focus_guard["human"] = None
+                        return
+                    _h.bring_to_front()
+                except Exception:
+                    pass
+
             def _top_refresh(manual=False, min_ms=None):
+                # V-0.0.15：每次刷新前先记住人工 tab，点击成功后把焦点还回去
+                _capture_human_tab()
                 # ① 频率闸门。min_ms 由前端传入"面板实际生效的最小间隔"，
                 #    前端已按反爬下限夹紧（>=5000ms）；这里再兜一道，防止
                 #    旧的残留 frame 传入异常小值绕过夹紧、重新触发封禁。
@@ -4539,6 +4590,7 @@ def run_account(key, cfg, stop_event, headless=False):
                     try:
                         if _click_refresh_in(_cached):
                             _refresh_gate["at"] = time.time()
+                            _give_focus_back()   # V-0.0.15 焦点归位
                             return True
                     except Exception:
                         pass
@@ -4563,6 +4615,7 @@ def run_account(key, cfg, stop_event, headless=False):
                         # 只有真的点到了才算一次"真实刷新"，节流基准才准确
                         _refresh_gate["at"] = time.time()
                         _refresh_target_cache["target"] = t   # 记住命中位置供下次快路径用
+                        _give_focus_back()   # V-0.0.15 焦点归位
                         return True
                     try:
                         tried.append((t.url or '')[:40])
@@ -4933,7 +4986,9 @@ def run_account(key, cfg, stop_event, headless=False):
                 # 幂等：几何已正确时零动作，不抢焦点、不打扰人工回复。
                 if time.time() - last_fs_check >= 3:
                     last_fs_check = time.time()
-                    enforce_fullscreen_watchdog(ctx, acc)
+                    # V-0.0.15：守护期绝不激活窗口（activate=False），
+                    # 否则会把抢单 tab 置前、抢走人工咨询消息 tab 的焦点
+                    enforce_fullscreen_watchdog(ctx, acc, activate=False)
 
                 # V-0.0.56 性能：会话确认脚本只需注入【会话页】——它不是给抢单页用的。
                 # 原逻辑每轮对所有非空白页（含抢单页/中台页）evaluate，等于每秒若干次
@@ -4964,7 +5019,9 @@ def run_account(key, cfg, stop_event, headless=False):
                         # 保证咨询消息页完整展示、发送按钮可见（不等下个 3 秒周期）。
                         # 无条件调用：守护函数幂等，已铺满时零动作；不依赖 availWidth
                         # （DPI 虚拟化下它也报 1280，条件判断会漏触发）。
-                        enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True)
+                        # V-0.0.15：activate=False——会话页是人工正在看的页，
+                        # 校准全屏时绝不激活/置前窗口，避免把焦点抢到抢单 tab。
+                        enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True, activate=False)
                         confirmed = None
                         for _retry in range(4):
                             try:
@@ -5332,6 +5389,9 @@ def run_account(key, cfg, stop_event, headless=False):
                                     # 不再写死 (1366,652)：屏幕/任务栏/chrome 高度变化时，
                                     # 写死值正是"发送按钮被裁在屏幕外"的根因。
                                     vpv = acc.get("_viewport") or default_viewport_size()
+                                    # V-0.0.15：开新 tab 前先记住人工正在看的咨询消息页
+                                    # （window.open/new_page 会自动激活新 tab，抢走焦点）。
+                                    _capture_human_tab()
                                     # 只复用空白标签页，没有就新建一个——
                                     # 绝不复用用户正在看的页面，否则会把用户页面导航走。
                                     newpage = pick_blank_or_new_page(ctx, acc=acc)
@@ -5379,7 +5439,11 @@ def run_account(key, cfg, stop_event, headless=False):
                                                 except Exception:
                                                     pass
                                             # V-0.0.13：新 tab 强制全屏铺满（新建窗口默认非最大化）
-                                            enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True)
+                                            # V-0.0.15：activate=False——恢复抢单不激活窗口，
+                                            # 人工咨询消息 tab 的焦点保持不变
+                                            enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True, activate=False)
+                                            # V-0.0.15：新 tab 被自动激活 → 把焦点还给人工咨询消息页
+                                            _give_focus_back()
                                             log(acc, f"✔ 新抢单标签页已就绪（{pg_url(_gp)[:70]}），"
                                                      "继续一轮一轮刷新抢题；人工咨询消息页保持独立，"
                                                      "可正常回复不受影响")
