@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.16"
+VERSION = "0.0.17"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1687,6 +1687,21 @@ JS_CORE = r"""
   // 暴露给 Python 读取状态（也便于自检红线关键词是否注入）
   window.__BJH_GRABBER_STATS__ = () => JSON.stringify(state.stats);
   window.__BJH_REDLINE_KWS__ = cfg.redlineKeywords || [];
+
+  // V-0.0.17：人工切回抢单页时，Python 守护检测到本 frame 存活但处于让位态
+  // (yielded)就调用本方法，主动夺回调度权、恢复本页刷新。
+  // 幂等：已持有调度权且正常刷新时返回 false，不做任何打断。
+  // 只在用户主动切回该抢单页、且该 page 有焦点时才由 Python 调用，避免多 tab
+  // 反复夺权抖动。
+  window.__bjhReclaim = () => {
+    if (!state.panelOn) return false;                 // 用户已主动结束，不复活
+    if (!state.yielded && state.running && isSchedOwner()) return false; // 已在正常刷新
+    state.yielded = false;
+    if (state.schedWatchdog) { clearInterval(state.schedWatchdog); state.schedWatchdog = null; }
+    log('人工已切回本抢单页，助手恢复刷新任务', 'ok');
+    start();
+    return true;
+  };
 })()
 """
 
@@ -5076,6 +5091,8 @@ def run_account(key, cfg, stop_event, headless=False):
             grab_missing_since = 0   # 抢单页丢失起始时间（抢到单后跳到会话页时用）
             grab_restore_fail = 0    # 恢复抢单连续失败次数（退避用，避免疯狂开标签）
             last_fs_check = 0        # V-0.0.13 全屏守护节流（每 3 秒校准所有窗口/tab）
+            # V-0.0.17：人工切回抢单页接管检测节流（每 3 秒扫一次其它 tab）
+            last_manual_grab_check = 0
             # 会话页确认：启动时已存在的会话页记为"已知"，避免把历史会话误算成刚抢到
             known_sessions = set()
             try:
@@ -5100,6 +5117,71 @@ def run_account(key, cfg, stop_event, headless=False):
                     # V-0.0.15：守护期绝不激活窗口（activate=False），
                     # 否则会把抢单 tab 置前、抢走人工咨询消息 tab 的焦点
                     enforce_fullscreen_watchdog(ctx, acc, activate=False)
+
+                # ── V-0.0.17 人工切回抢单页 → 让该页接管刷新任务 ──
+                # 场景链：启动 tab A 抢单 → 人工在 A 点菜单进非抢单页 → 程序另开
+                # tab B 抢单（grab_page_ref=B）→ 人工又在 A 点「咨询抢单」回到抢单页。
+                # 此时 A 有抢单 frame 但脚本未注入，面板靠共享快照显示"运行中"却不刷新。
+                # 修复：每 3 秒扫一遍所有 tab，找"有抢单 frame 但脚本未注入/已失效"
+                # 的那一个，给它补面板 + 注入 JS_CORE。新实例 start()→claimSched 夺权
+                # 成为 owner 开始刷新；旧 owner 下一拍 yield（V-0.0.16 面板保持运行中）。
+                # 约束：
+                #   ① 严格排除会话页/空白页，绝不把人工回复的咨询消息页当抢单页；
+                #   ② 只处理"非当前绑定页"的抢单 frame：当前 grab_page_ref 是正在
+                #      刷新的 owner，一律不动（避免每轮重复注入、多实例夺权抖动）；
+                #   ③ 对候选页分两种：脚本未注入→补面板+注入；脚本存活但已让位
+                #      (running=false)→调 __bjhReclaim 主动夺权恢复刷新；
+                #   ④ 接管后立即把 grab_page_ref 切过去，同一时刻只有一个绑定目标。
+                if time.time() - last_manual_grab_check >= 3:
+                    last_manual_grab_check = time.time()
+                    try:
+                        for _pg in ctx.pages:
+                            if _pg is grab_page_ref or _pg.is_closed():
+                                continue
+                            if is_blank_page(_pg) or is_session_page(_pg):
+                                continue
+                            _fr = grab_frame_of(_pg)
+                            if _fr is None:
+                                continue
+                            # 候选抢单页存在。读它的脚本状态：
+                            #   None        = 未注入/脚本失效 → 补注入
+                            #   {'running':bool} = 已注入 → running=false 表示已让位
+                            _st = None
+                            try:
+                                _st = _fr.evaluate(r"""() => {
+                                  if (!window.__BJH_GRABBER_RUNNING__ || !window.__BJH_STATE_SNAP__) return null;
+                                  return { running: !!window.__BJH_STATE_SNAP__.running };
+                                }""")
+                            except Exception:
+                                _st = None
+                            _took = False
+                            if _st is None:
+                                # 抢单 frame 在、但脚本未注入/已失效 → 补面板 + 注入
+                                try:
+                                    _pg.evaluate(TOP_PANEL_JS)
+                                except Exception:
+                                    pass
+                                try:
+                                    _fr.evaluate(js)
+                                    _took = True
+                                except Exception:
+                                    pass
+                            elif not _st.get('running'):
+                                # 脚本存活但处于让位态（人工切回的旧抢单页）→ 主动夺权
+                                try:
+                                    _took = bool(_fr.evaluate("() => !!(window.__bjhReclaim && window.__bjhReclaim())"))
+                                except Exception:
+                                    _took = False
+                            if _took:
+                                page = _pg
+                                grab_page_ref = _pg
+                                injected_frame = _fr
+                                last_url = _fr.url
+                                log(acc, "人工已切回抢单页，助手接管该页刷新任务"
+                                         "（原抢单页自动让位，面板保持运行中）")
+                            break
+                    except Exception:
+                        pass
 
                 # V-0.0.56 性能：会话确认脚本只需注入【会话页】——它不是给抢单页用的。
                 # 原逻辑每轮对所有非空白页（含抢单页/中台页）evaluate，等于每秒若干次
