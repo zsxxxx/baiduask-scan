@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.11"
+VERSION = "0.0.12"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -670,17 +670,44 @@ JS_CORE = r"""
   // 办法：每次注入生成一个唯一 token 写到 localStorage（同源共享），
   // 后注入的实例夺走调度权，旧实例在下一拍发现自己不是 owner 就自动让位。
   const TOK_KEY = '__BJH_SCHED_TOKEN__';
+  // V-0.0.12：调度 token 增加「心跳 + 复辟」。
+  // 旧逻辑是一次性永久让位：新 tab 抢走 token 后，旧 tab 的 yieldSched() 把
+  // state.running 设 false 就再也不恢复。一旦持有 token 的那个 tab 被人工导航
+  // 到会话页/被关闭，token 成了「死令牌」，没有任何实例再刷新 → 抢单彻底中断。
+  // 现在 owner 每 5 秒写一次心跳时间戳；任何实例发现心跳超过 20 秒没更新，就
+  // 判定持有者已失效并夺权复辟，保证「人工介入后抢单始终不中断」。
+  const TOK_TS_KEY = '__BJH_SCHED_TS__';
+  const TOK_STALE_MS = 20000;
   const myToken = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   function claimSched() {
-    try { localStorage.setItem(TOK_KEY, myToken); } catch (e) {}
+    try {
+      localStorage.setItem(TOK_KEY, myToken);
+      localStorage.setItem(TOK_TS_KEY, String(Date.now()));
+    } catch (e) {}
+  }
+  function beatSched() {
+    try {
+      if ((localStorage.getItem(TOK_KEY) || '') === myToken)
+        localStorage.setItem(TOK_TS_KEY, String(Date.now()));
+    } catch (e) {}
   }
   function isSchedOwner() {
     try {
       const cur = localStorage.getItem(TOK_KEY) || '';
       if (!cur) return true;
-      return cur === myToken;
+      if (cur === myToken) return true;
+      // token 属于别的实例，但它的心跳已停 → 持有者 tab 已失效，夺权复辟
+      const ts = Number(localStorage.getItem(TOK_TS_KEY) || 0);
+      if (ts && Date.now() - ts > TOK_STALE_MS) {
+        claimSched();
+        return true;
+      }
+      return false;
     } catch (e) { return true; }
   }
+  // 独立心跳：与刷新调度解耦，长休息期间也持续报活，
+  // 避免其他 tab 误判 owner 已死而重复夺权。
+  setInterval(() => { if (!state.yielded) beatSched(); }, 5000);
   function yieldSched() {
     if (state.yielded) return;
     state.yielded = true;
@@ -691,6 +718,20 @@ JS_CORE = r"""
     state.running = false;
     log('检测到更新的抢单实例，已自动让出刷新/扫描（避免重复刷新）', 'info');
     renderState();
+    // V-0.0.12：让位后保留看门狗。若持有 token 的 tab 被导航/关闭（心跳停止），
+    // 本实例夺权并恢复调度——这是「抢单不中断」的关键兜底。
+    if (!state.schedWatchdog) {
+      state.schedWatchdog = setInterval(() => {
+        if (!state.yielded) { clearInterval(state.schedWatchdog); state.schedWatchdog = null; return; }
+        if (isSchedOwner()) {
+          state.yielded = false;
+          clearInterval(state.schedWatchdog);
+          state.schedWatchdog = null;
+          log('原抢单标签页已失效，本标签页接管抢单调度（保证不中断）', 'info');
+          start();
+        }
+      }, 3000);
+    }
   }
 
   // V-0.0.56 性能：日志 DOM 渲染节流。原 log() 每次都 renderLog() 重建最多 80 条
@@ -3409,10 +3450,22 @@ def grab_frame_now(ctx):
         return None, None
 
 
-def wait_grab_frame(ctx, timeout=20, poll_ms=500):
-    """轮询等待抢单 frame 出现。返回 (page, frame)；超时返回 (None, None)。"""
+def wait_grab_frame(ctx, timeout=20, poll_ms=500, scope_page=None):
+    """轮询等待抢单 frame 出现。返回 (page, frame)；超时返回 (None, None)。
+
+    V-0.0.12：scope_page 【优先】在目标 tab 内找 frame，避免恢复时把别处已有的
+    抢单 tab 误当成「新 tab 已就绪」、导致刚开的中台 tab 没人接管。
+    但 Firefox 的 PC 流程里「去抢单」本身可能新开 tab，所以保留全局兜底：
+    find_grab_page/grab_frame_of 内部已排除会话页与空白页，绝不会误拿人工 tab。"""
     deadline = time.time() + timeout
     while True:
+        if scope_page is not None:
+            try:
+                fr = grab_frame_of(scope_page) if not scope_page.is_closed() else None
+            except Exception:
+                fr = None
+            if fr is not None:
+                return scope_page, fr
         pg, fr = grab_frame_now(ctx)
         if fr is not None:
             return pg, fr
@@ -3730,23 +3783,24 @@ def navigate_grab_flow(ctx, page, acc, flow_url=None, scope=None):
     wait_text_any(ctx, ["咨询抢单", "去抢单"], timeout=10, scope=sc)
 
     # ② 点【咨询抢单】；如果已经在抢单视图就不用点
-    _pg, _fr = grab_frame_now(ctx)
+    # V-0.0.12：只在目标 tab 内判断，避免全局命中别处抢单 tab 而跳过本 tab 的点击
+    _fr = grab_frame_of(page)
     if _fr is None:
         if not nav_click_text(ctx, "咨询抢单", acc, exclude_hint="「咨询抢单」", scope=sc):
             log(acc, "未找到独立的「咨询抢单」按钮（可能已在抢单视图，继续下一步）")
         wait_text_any(ctx, ["去抢单", "刷新"], timeout=8, scope=sc)
 
     # ③ 还没到抢单视图才点【去抢单】
-    _pg, _fr = grab_frame_now(ctx)
+    _fr = grab_frame_of(page)
     if _fr is None:
         if not nav_click_text(ctx, "去抢单", acc, exclude_hint="「去抢单」", scope=sc):
             log(acc, "未找到「去抢单」按钮——可能页面结构不同或需要登录，继续检测")
         wait_text_any(ctx, ["刷新", "太火爆", "抢光", "暂无"], timeout=12, scope=sc)
 
     # ④ 兜底：前两步都没落到抢单视图时，再等一次抢单 frame（列表可能是异步渲染的）
-    _pg, _fr = grab_frame_now(ctx)
+    _fr = grab_frame_of(page)
     if _fr is None:
-        wait_grab_frame(ctx, timeout=8, poll_ms=400)
+        wait_grab_frame(ctx, timeout=8, poll_ms=400, scope_page=page)
 
     # 打印当前所有标签页 URL，便于诊断流程落点
     try:
@@ -3774,7 +3828,9 @@ def enter_grab_view(ctx, page, acc, grab_url, timeout=25):
     else:
         navigate_grab_flow(ctx, page, acc, flow_url=url, scope=[page])
     # 等抢单 frame 出现（条件等待，最长 timeout 秒）
-    pg, fr = wait_grab_frame(ctx, timeout=timeout)
+    # V-0.0.12：目标 tab 优先，避免恢复时误认别处的抢单 tab（全局兜底仍保留，
+    # 供 Firefox「去抢单」新开 tab 的场景使用，且已排除人工会话页）
+    pg, fr = wait_grab_frame(ctx, timeout=timeout, scope_page=page)
     if fr is not None and pg is not None:
         return pg, fr
     return None, None
@@ -4555,16 +4611,36 @@ def run_account(key, cfg, stop_event, headless=False):
             except Exception:
                 st = {"logged": False, "reason": "检测异常"}
 
-            # 抢单界面在跨域 iframe 里，需要在所有标签页/frame 中找到含「刷新」的那个。
-            # 找到后同步把 page 指向该标签页——PC 流程点击「去抢单」可能新开标签，
-            # 若仍用旧的 page，面板会注入到空白页/咨询中台，表现为多个空白页没人接管。
+            # V-0.0.12：抢单专属标签页强绑定。
+            # 旧逻辑每轮守护都全局扫描 ctx.pages 找抢单 frame，并用 nonlocal page
+            # 把 page 切到命中那个 tab。人工打开咨询消息会话页后，一旦扫描命中
+            # 别的 tab，page 就漂移：面板被注入到人工 tab、抢单 tab 反而没人管，
+            # 表现为「两个 tab 互相干扰 / 抢单中断」。现在改为：
+            #   ① 专属 tab 还活着 → 只扫它自己，绝不碰人工会话 tab；
+            #   ② 专属 tab 失效（被导航到会话页/关闭）→ 才全局扫描一次重新绑定；
+            #   ③ 全局结果若是会话页一律拒绝，防止把人工 tab 误绑成抢单 tab。
+            grab_page_ref = None
+
             def find_grab_frame():
-                nonlocal page
+                nonlocal page, grab_page_ref
+                targets = []
+                if grab_page_ref is not None:
+                    try:
+                        if not grab_page_ref.is_closed():
+                            targets.append(grab_page_ref)
+                    except Exception:
+                        pass
+                for p in targets:
+                    fr = grab_frame_of(p)
+                    if fr is not None:
+                        return fr
+                # 专属 tab 失效：全局扫描一次，重新绑定真正的抢单 tab
                 _pg, _fr = find_grab_page(ctx, 0)
-                if _fr is not None:
-                    if _pg is not None and _pg != page:
-                        log(acc, f"抢单页位于另一标签页，已切换：{pg_url(_pg)[:90]}")
+                if _fr is not None and _pg is not None and not is_session_page(_pg):
+                    if _pg != page:
+                        log(acc, f"抢单页位于另一标签页，已重新绑定：{pg_url(_pg)[:90]}")
                     page = _pg
+                    grab_page_ref = _pg
                     return _fr
                 return None
 
@@ -4946,8 +5022,12 @@ def run_account(key, cfg, stop_event, headless=False):
                                 for _pg in ctx.pages:
                                     for _fr in _pg.frames:
                                         try:
+                                            # V-0.0.12：只统计「真正持有调度权且在跑」的实例。
+                                            # 旧口径只看 __BJH_GRABBER_RUNNING__（注入标志），
+                                            # 已让位的 tab 也计入，导致常年报「运行实例2个」误报。
                                             if _fr.evaluate(
-                                                    "() => !!window.__BJH_GRABBER_RUNNING__"):
+                                                    "() => !!window.__BJH_GRABBER_RUNNING__ && "
+                                                    "!!(window.__BJH_STATE_SNAP__||{}).running"):
                                                 _run += 1
                                                 _run_where.append((_fr.url or '')[-24:])
                                         except Exception:
@@ -5167,6 +5247,9 @@ def run_account(key, cfg, stop_event, headless=False):
                                             injected_frame = _gf
                                             last_url = _gf.url
                                             page = _gp
+                                            # V-0.0.12：立即把抢单专属绑定切到新 tab，
+                                            # 后续守护只扫它，绝不碰人工打开的咨询消息页。
+                                            grab_page_ref = _gp
                                             # 流程若另开了标签页承载抢单页，关掉临时的中台页，避免标签堆积
                                             if _gp is not newpage:
                                                 try:
@@ -5174,7 +5257,8 @@ def run_account(key, cfg, stop_event, headless=False):
                                                 except Exception:
                                                     pass
                                             log(acc, f"✔ 新抢单标签页已就绪（{pg_url(_gp)[:70]}），"
-                                                     "继续一轮一轮刷新抢题")
+                                                     "继续一轮一轮刷新抢题；人工咨询消息页保持独立，"
+                                                     "可正常回复不受影响")
                                             grab_restore_fail = 0
                                         else:
                                             log(acc, "新抢单标签页未就绪，下轮重试")
