@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.6"
+VERSION = "0.0.7"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -145,12 +145,14 @@ JS_CORE = r"""
   // 配置由 Python 启动时注入；用户在面板上的改动存到 localStorage，
   // 这样 iframe 刷新导致脚本重新注入后，勾选状态不会被重置回默认值。
   const CFG_KEY = '__BJH_GRABBER_CFG__';
-  const CFG_VER = 3;  // 配置结构版本：v1/v2 存过被下限改写的间隔（500ms/3000ms），需丢弃重建
+  // V-0.0.7 反爬：v3 存过被激进刷新的间隔（100~2000ms，1 秒刷好几次），
+  // 这是触发平台反爬封禁的直接原因。升级到 v4 丢弃旧间隔，强制重建为反爬安全值。
+  const CFG_VER = 4;
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(CFG_KEY) || '{}') || {}; } catch (e) {}
   if (saved._v !== CFG_VER) {
-    // 旧版配置：丢弃其中被下限钳制过的刷新间隔（改回默认 4000~8000ms），
-    // 但保留用户勾选偏好（enabled/autoGrab/sound），避免"勾选又被取消"。
+    // 旧版配置：丢弃其中被钳制过的激进刷新间隔（改回反爬默认值），
+    // 但保留用户勾选偏好（enabled/autoGrab/sound/voice），避免"勾选又被取消"。
     const kept = {};
     ['enabled', 'autoGrab', 'sound', 'voice'].forEach(k => { if (k in saved) kept[k] = saved[k]; });
     saved = kept;
@@ -158,8 +160,24 @@ JS_CORE = r"""
   }
   const cfg = Object.assign({
     enabled: true,
-    refreshMinMs: 4000,
-    refreshMaxMs: 8000,
+    // V-0.0.7 反爬：默认间隔增大（原 100~2000ms 1 秒刷多次 → 触发封禁）。
+    refreshMinMs: 5000,
+    refreshMaxMs: 9000,
+    // ★ 反爬节流策略（V-0.0.7，防封禁）
+    // ① antiCrawlEnabled：总开关；开启后下面策略全部生效
+    // ② refreshFloorMs：刷新间隔硬下限——无论面板/命令行填多小，实际间隔不会低于此值
+    // ③ restEveryN：每刷 N 次进入一次长休息
+    // ④ restMinMs/restMaxMs：长休息随机区间（默认 2~5 分钟）
+    // ⑤ pauseMinMs/pauseMaxMs：每次刷新后的随机停顿（秒级，叠加在间隔上）
+    antiCrawlEnabled: true,
+    refreshFloorMs: 5000,
+    restEveryN: 10,
+    restMinMs: 120000,
+    restMaxMs: 300000,
+    pauseMinMs: 1000,
+    pauseMaxMs: 4000,
+    restVoiceText: '已进入反爬保护休息，几分钟后自动恢复抢单，请稍候。',
+    resumeVoiceText: '休息结束，已恢复自动抢单。',
     // 空状态低频探测：默认关闭（用户要求一直刷新抢单，不降频）。
     // 如需恢复降频避免风控，可把 probeEnabled 设为 true。
     probeEnabled: false,
@@ -204,6 +222,20 @@ JS_CORE = r"""
     cfg.refreshMinMs = __CONFIG__.refreshMinMs;
     cfg.refreshMaxMs = __CONFIG__.refreshMaxMs;
   }
+  // ★ V-0.0.7 反爬硬下限：教育账号曾因 100~2000ms 高频刷新被封禁一天。
+  // 开启反爬后，无论配置来自命令行/面板/默认，实际刷新间隔不得低于 refreshFloorMs，
+  // 且面板填写值超限时自动回弹到下限（面板 UI 同步显示实际值，避免"填多少跑更快"错觉）。
+  // 抽成函数：初始化、面板 syncCfg、顶层 setCfg 三条路径都要钳制，
+  // 否则用户/旧配置填了小间隔会从面板路径绕过硬下限重新触发封禁。
+  function clampAntiCrawl() {
+    if (!cfg.antiCrawlEnabled) return false;
+    const floor = Math.max(1000, Number(cfg.refreshFloorMs) || 5000);
+    const oldMin = Number(cfg.refreshMinMs), oldMax = Number(cfg.refreshMaxMs);
+    if (oldMin < floor) cfg.refreshMinMs = floor;
+    if (oldMax < floor) cfg.refreshMaxMs = floor;
+    return (cfg.refreshMinMs !== oldMin || cfg.refreshMaxMs !== oldMax);
+  }
+  clampAntiCrawl();
   // 暴露给 Python（启动时打印实际生效间隔 / 诊断用）
   window.__BJH_CFG__ = cfg;
 
@@ -507,9 +539,33 @@ JS_CORE = r"""
     if (!sentToPanel) speakLocal(order.text);
   }
 
+  // V-0.0.7 反爬：单次语音提示（休息开始/结束），发给顶层面板播一次即停。
+  // 与"抢到单/未回复消息"的循环播报通道分开，避免互相覆盖、也不需要人工介入停止。
+  function announceNotice(text) {
+    if (!cfg.voice) return;
+    const msg = withAccPrefix(text || '');
+    log('📢 ' + msg, 'info');
+    let sent = false;
+    try {
+      window.top.postMessage({
+        __bjhSource: 'grabber-frame', __bjhNotice: { text: msg, at: Date.now() }
+      }, '*');
+      sent = true;
+    } catch (e) { sent = false; }
+    if (sent) {
+      try { sent = !!(window.top.document && window.top.document.getElementById('bjh-grabber-panel'))
+                    || window.top === window; } catch (e) { sent = false; }
+    }
+    if (!sent) speakLocal(msg);   // 顶层无面板时本地播一次兜底
+  }
+
   const state = {
     running: false, refreshTimer: null, scanTimer: null, grabDebounce: null,
     refreshScanTimer: null,  // V-0.0.55：刷新落地后的即时补扫 timer
+    // V-0.0.7 反爬：连续刷新计数（用于每 N 次长休息）+ 休息状态
+    refreshStreak: 0,        // 自上次长休息以来已刷新的次数
+    resting: false,          // 是否处于长休息中
+    restUntil: 0,            // 本次长休息结束时刻（Date.now() 毫秒）
     // attempts=点击过多少次抢单按钮；grabs=经会话页确认后真正抢到的单数
     stats: { refresh: 0, found: 0, attempts: 0, grabs: 0, scan: 0, startAt: 0 },
     logs: [], lastGrabAt: 0, busy: false, seen: new Map(),
@@ -838,9 +894,57 @@ JS_CORE = r"""
     const max = Math.max(min, cfg.refreshMaxMs);
     return { min, max };
   }
+  // ★ V-0.0.7 反爬：进入一次长休息（连续刷新达到 restEveryN 次后调用）。
+  function beginRest(reason) {
+    const rMin = Math.max(1000, Number(cfg.restMinMs) || 120000);
+    const rMax = Math.max(rMin, Number(cfg.restMaxMs) || 300000);
+    const restMs = rMin + Math.random() * (rMax - rMin);
+    state.resting = true;
+    state.restUntil = Date.now() + restMs;
+    state.refreshStreak = 0;
+    state.lastRestLog = 0;
+    state.restReason = reason || '';
+    log('🛡 反爬保护：' + (reason || '连续刷新达到阈值')
+        + '，进入长休息 ' + Math.round(restMs / 1000) + ' 秒（期间不刷新）', 'warn');
+    announceNotice(cfg.restVoiceText || '已进入反爬保护休息，几分钟后自动恢复抢单，请稍候。');
+    renderStats();
+  }
+  // 供 Python 侧诊断调用：检测到平台风控/封禁提示时强制进入长休息
+  window.__bjhRiskRest = (reason) => {
+    if (!state.running || state.resting) return false;
+    beginRest(reason || '检测到平台风控提示');
+    if (state.refreshTimer) { clearTimeout(state.refreshTimer); }
+    scheduleRefresh();
+    return true;
+  };
   function scheduleRefresh() {
     clearTimeout(state.refreshTimer);
     if (!state.running || !cfg.enabled) return;
+
+    // ★ V-0.0.7 反爬：长休息期间完全停止自动刷新，只做倒计时；到点后语音提示并恢复。
+    if (state.resting) {
+      const left = Math.max(0, state.restUntil - Date.now());
+      if (left > 0) {
+        state.nextRefreshAt = Date.now() + left;
+        // 面板剩余时间每秒刷新；日志每 30 秒一条，避免刷屏
+        if (!state.lastRestLog || Date.now() - state.lastRestLog >= 30000) {
+          state.lastRestLog = Date.now();
+          log('🛡 反爬休息中，剩余约 ' + Math.ceil(left / 1000) + ' 秒（不刷新）', 'info');
+        }
+        renderStats();
+        state.refreshTimer = setTimeout(() => scheduleRefresh(), Math.min(1000, left));
+        return;
+      }
+      // 休息结束：清状态、重置连续计数、播报恢复提示
+      state.resting = false;
+      state.restUntil = 0;
+      state.refreshStreak = 0;
+      state.lastRestLog = 0;
+      state.restReason = '';
+      log('✅ 反爬休息结束，已恢复自动刷新', 'ok');
+      announceNotice(cfg.resumeVoiceText || '休息结束，已恢复自动抢单。');
+    }
+
     // 空状态降频：超过 probeAfterMs 没看到真实抢单按钮，说明当前页面大概率
     // 无单 / 已抢光 / 被风控简化，此时高频刷新毫无意义且会越刷越受限。
     const seenAt = state.lastRealGrabSeenAt || state.stats.startAt || Date.now();
@@ -857,18 +961,35 @@ JS_CORE = r"""
       }
       renderStats();
     }
-    // 按填写值调度：不再设置安全下限，实际间隔 = 输入框 min ~ max 的随机值
+    // ★ V-0.0.7 反爬调度：基础随机间隔（已被硬下限抬到 >= refreshFloorMs）
+    //   + 每次刷新后的随机停顿（pauseMinMs~pauseMaxMs，秒级）。
+    //   实际间隔 = 基础间隔 + 停顿，默认约 6~13 秒，远低于触发封禁的高频刷新。
     const eff = effectiveInterval();
     const min = eff.min, max = eff.max;
     const span = Math.max(0, max - min);
-    const delay = min + Math.random() * span;
+    let delay = min + Math.random() * span;
+    if (cfg.antiCrawlEnabled) {
+      const pMin = Math.max(0, Number(cfg.pauseMinMs) || 0);
+      const pMax = Math.max(pMin, Number(cfg.pauseMaxMs) || pMin);
+      delay += pMin + Math.random() * Math.max(0, pMax - pMin);
+    }
     // 记录下次刷新的预定时刻：抢单扫描调度据此在刷新落地瞬间补一次扫描，
     // 这样「刷新次数」与「扫描节奏」的关系明确可解释（刷新N次≈至少N次有效扫描）。
     state.nextRefreshAt = Date.now() + delay;
     state.refreshTimer = setTimeout(() => {
       if (!state.running) return;
       if (!isSchedOwner()) { yieldSched(); return; }
+      const before = state.stats.refresh;
       doRefresh(false);
+      // ★ V-0.0.7 反爬：只有真实发起刷新（计数增加）才计入连续刷新。
+      //   每 restEveryN 次进入一次长休息，避免长时间高频请求触发平台封禁。
+      if (cfg.antiCrawlEnabled && !state.resting && state.stats.refresh > before) {
+        state.refreshStreak++;
+        const everyN = Math.max(1, Number(cfg.restEveryN) || 10);
+        if (state.refreshStreak >= everyN) {
+          beginRest('连续刷新 ' + everyN + ' 次');
+        }
+      }
       scheduleRefresh();
     }, delay);
   }
@@ -1118,6 +1239,13 @@ JS_CORE = r"""
       cfg.enabled = $('bjhGEnabled').checked;
       cfg.refreshMinMs = Math.max(1, Number($('bjhGMinMs').value) || 4000);
       cfg.refreshMaxMs = Math.max(cfg.refreshMinMs, Number($('bjhGMaxMs').value) || 8000);
+      // V-0.0.7 反爬：面板填太小也强制回弹到下限，并把回弹后的真实值写回输入框，
+      // 否则用户看到"填 100 却在跑 5000"的错觉（历史 bug）。
+      if (clampAntiCrawl()) {
+        $('bjhGMinMs').value = cfg.refreshMinMs;
+        $('bjhGMaxMs').value = cfg.refreshMaxMs;
+        log('🛡 反爬保护：间隔被强制提升到 ' + cfg.refreshMinMs + '~' + cfg.refreshMaxMs + 'ms（防封禁）', 'warn');
+      }
       cfg.autoGrab = $('bjhGAutoGrab').checked;
       cfg.sound = $('bjhGSound').checked;
       if ($('bjhGVoice')) cfg.voice = $('bjhGVoice').checked;
@@ -1188,7 +1316,15 @@ JS_CORE = r"""
                  voice: cfg.voice, grabScanMs: cfg.grabScanMs,
                  announceGapMs: cfg.announceGapMs, announceDurationMs: cfg.announceDurationMs,
                  announceMsgText: cfg.announceMsgText, accountType: cfg.accountType,
-                 effMinMs: effectiveInterval().min, effMaxMs: effectiveInterval().max }
+                 effMinMs: effectiveInterval().min, effMaxMs: effectiveInterval().max,
+                 antiCrawlEnabled: !!cfg.antiCrawlEnabled, restEveryN: cfg.restEveryN,
+                 refreshFloorMs: cfg.refreshFloorMs },
+          // ★ V-0.0.7 反爬：休息状态推送给顶层面板显示
+          antiCrawl: { enabled: !!cfg.antiCrawlEnabled, resting: !!state.resting,
+                       restUntil: state.restUntil || 0,
+                       restLeftMs: state.resting ? Math.max(0, state.restUntil - Date.now()) : 0,
+                       streak: state.refreshStreak || 0,
+                       everyN: Math.max(1, Number(cfg.restEveryN) || 10) }
         }
       }, '*');
     } catch (e) {}
@@ -1213,6 +1349,12 @@ JS_CORE = r"""
       const annIv = cfg.voice
         ? `播报 <b>${cfg.accountType ? (cfg.accountType + '账号') : '本账号'}</b> · <b>${Math.round((cfg.announceGapMs || 10000) / 1000)}</b> 秒/次 · 持续 <b>${Math.round((cfg.announceDurationMs || 60000) / 1000)}</b> 秒`
         : '播报 <b>已关闭</b>';
+      // V-0.0.7 反爬状态：休息中显示倒计时，否则显示距下次长休息还差几次刷新
+      const everyN = Math.max(1, Number(cfg.restEveryN) || 10);
+      const antiIv = !cfg.antiCrawlEnabled ? ''
+        : state.resting
+          ? `🛡 <b style="color:#e67e22">反爬休息中</b> · 剩余 <b>${Math.ceil(Math.max(0, state.restUntil - Date.now()) / 1000)}</b> 秒 · 期间不刷新`
+          : `🛡 反爬保护 · 已刷 <b>${state.refreshStreak || 0}/${everyN}</b> 次（下限 ${cfg.refreshFloorMs}ms，每次后停顿）`;
       // 扫描频率（次/秒）：比累计次数更能说明"扫得密不密"。
       // 累计「扫描」数与「刷新」数本来就不是同一量纲（刷新=重新拉列表，
       // 扫描=在当前列表里找抢单按钮），直接并列会让人误以为两个数该相等。
@@ -1229,6 +1371,7 @@ JS_CORE = r"""
         + `<span title="扫描=每 ${scanIv}ms 在当前列表里找一次可抢订单（${scanRate.toFixed(1)} 次/秒），比刷新密得多，属正常">扫描 <b>${scanRate.toFixed(1)}</b>次/秒</span> · `
         + `<span title="发现=识别到可点击抢单按钮的次数">发现 <b>${state.stats.found}</b></span><br>`
         + `已抢到 <b>${state.stats.grabs}</b> 题 · 点击 <b>${state.stats.attempts || 0}</b> 次 · 已运行 <b>${mins}</b> 分钟<br>间隔 ${iv} · 上次刷新 ${agoTxt}<br>${annIv}`
+        + (antiIv ? `<br>${antiIv}` : '')
         + `<br><span class="bjh-g-types" title="按历史确认次数统计的题目类型">类型 ${String(typeTop).replace(/</g, '&lt;')}</span>`;
     }
     // V-0.0.57 性能：renderStats 每次刷新（快至 100ms）都会调用，
@@ -1281,6 +1424,8 @@ JS_CORE = r"""
         cfg.enabled = !!c.enabled;
         cfg.refreshMinMs = Math.max(1, Number(c.refreshMinMs) || 4000);
         cfg.refreshMaxMs = Math.max(cfg.refreshMinMs, Number(c.refreshMaxMs) || 8000);
+        // V-0.0.7 反爬：顶层面板 setCfg 同样强制回弹到硬下限
+        clampAntiCrawl();
         cfg.autoGrab = !!c.autoGrab;
         cfg.sound = !!c.sound;
         if ('voice' in c) cfg.voice = !!c.voice;
@@ -1725,6 +1870,15 @@ TOP_PANEL_JS = r"""
     const d = e.data;
     if (!d || d.__bjhSource !== 'grabber-frame') return;
     if (d.__bjhState && d.__bjhState.cfg) annApplyCfg(d.__bjhState.cfg);
+    // V-0.0.7 反爬：休息开始/结束的单次语音提示，播一遍即停，不进入循环播报。
+    // 文本在 iframe 侧已用 withAccPrefix 加过账号前缀，这里直接播。
+    // 不调用 annStop：若恰好有抢单循环播报，只打断当前一句，ann.timer 下一拍照常续播，
+    // 避免休息提示把"抢到单"的持续提醒整个掐掉导致漏处理。
+    if (d.__bjhNotice) {
+      const txt = String(d.__bjhNotice.text || '');
+      if (txt) annSpeak(txt, () => {});
+      return;
+    }
     if (!d.__bjhNewOrder) return;
     if (d.__bjhNewOrder.enabled === false) { annStop('已关闭语音播报', true); return; }
     annStart(d.__bjhNewOrder);
@@ -1824,13 +1978,21 @@ TOP_PANEL_JS = r"""
     // 用户一眼就能看出刷新频率是否等于自己填写的间隔（解决"刷新数与扫描数对不上"的困惑）
     const ago = Number(st.lastRefreshAgo);
     const agoTxt = (ago >= 0) ? (ago < 1000 ? '刚刚' : Math.round(ago / 1000) + ' 秒前') : '—';
+    // V-0.0.7 反爬状态：休息中显示倒计时，否则显示距下次长休息还差几次刷新
+    const ac = st.antiCrawl || {};
+    const acEveryN = Math.max(1, Number(ac.everyN) || 10);
+    const antiIvTop = !ac.enabled ? ''
+      : ac.resting
+        ? `🛡 <b style="color:#e67e22">反爬休息中</b> · 剩余 <b>${Math.ceil((Number(ac.restLeftMs) || 0) / 1000)}</b> 秒 · 期间不刷新`
+        : `🛡 反爬保护 · 已刷 <b>${Number(ac.streak) || 0}/${acEveryN}</b> 次`;
     $('bjhGStats').innerHTML =
       `<span title="刷新=真实点击刷新按钮的次数（间隔 ${cfgNow.refreshMinMs||4000}~${cfgNow.refreshMaxMs||8000}ms）">刷新 <b>${ss.refresh || 0}</b></span> · `
       + `<span title="扫描=每 ${scanIv2}ms 在当前列表里找一次可抢订单（${scanRate.toFixed(1)} 次/秒），比刷新密得多，属正常">扫描 <b>${scanRate.toFixed(1)}</b>次/秒</span> · `
       + `<span title="发现=识别到可点击抢单按钮的次数">发现 <b>${ss.found || 0}</b></span><br>`
       + `已抢到 <b>${ss.grabs || 0}</b> 题 · 点击 <b>${ss.attempts || 0}</b> 次 · 已运行 <b>${mins}</b> 分钟<br>`
       + `间隔 ${cfgNow.refreshMinMs||4000}~${cfgNow.refreshMaxMs||8000}ms · 上次刷新 ${agoTxt}<br>` +
-      annIv + `<br><span class="bjh-g-types" title="按历史确认次数统计的题目类型">类型 ${String(typeTop).replace(/</g,'&lt;')}</span>`;
+      annIv + (antiIvTop ? `<br>${antiIvTop}` : '')
+      + `<br><span class="bjh-g-types" title="按历史确认次数统计的题目类型">类型 ${String(typeTop).replace(/</g,'&lt;')}</span>`;
     const gg = $('bjhGGrabbed');
     if (gg) {
       const gl = st.grabbed || [];
@@ -1856,16 +2018,30 @@ TOP_PANEL_JS = r"""
       $('bjhGSound').checked = !!c.sound;
       if ($('bjhGVoice')) $('bjhGVoice').checked = !!c.voice;
     }
+    // V-0.0.7 反爬：缓存 iframe 侧实际生效的下限，供本地 syncCfg 回弹输入框
+    if (st.cfg) {
+      window.__bjhFloor = Math.max(1000, Number(st.cfg.refreshFloorMs) || 5000);
+      window.__bjhAntiOn = !!st.cfg.antiCrawlEnabled;
+    }
   });
 
   // 控件变化 → 通知 iframe；标记用户已改动，避免被状态回推覆盖
   function syncCfg() {
     window.__bjhCfgTouched = true;
-    const minMs = Math.max(1, Number($('bjhGMinMs').value) || 4000);
+    let minMs = Math.max(1, Number($('bjhGMinMs').value) || 4000);
+    let maxMs = Math.max(minMs, Number($('bjhGMaxMs').value) || 8000);
+    // V-0.0.7 反爬：顶层本地也按 iframe 下限回弹，保证输入框显示 = 实际生效值
+    if (window.__bjhAntiOn !== false) {
+      const floor = Math.max(1000, Number(window.__bjhFloor) || 5000);
+      if (minMs < floor) minMs = floor;
+      if (maxMs < floor) maxMs = floor;
+      if (String($('bjhGMinMs').value) !== String(minMs)) $('bjhGMinMs').value = minMs;
+      if (String($('bjhGMaxMs').value) !== String(maxMs)) $('bjhGMaxMs').value = maxMs;
+    }
     send('setCfg', {
       enabled: $('bjhGEnabled').checked,
       refreshMinMs: minMs,
-      refreshMaxMs: Math.max(minMs, Number($('bjhGMaxMs').value) || 8000),
+      refreshMaxMs: maxMs,
       autoGrab: $('bjhGAutoGrab').checked,
       sound: $('bjhGSound').checked,
       voice: $('bjhGVoice') ? $('bjhGVoice').checked : true
@@ -4021,15 +4197,20 @@ def run_account(key, cfg, stop_event, headless=False):
             # frame 若被页面重建/关闭，click 会抛异常 → 自动失效并回退全量扫描。
             _refresh_target_cache = {"target": None, "fails": 0}
 
+            # V-0.0.7 反爬：Python 侧兜底硬下限（防旧 frame 绕过前端夹紧）。
+            # 教育账号曾因 100~2000ms 高频刷新被封禁一天，这里对非手动刷新强制 >= 5 秒。
+            _ANTI_CRAWL_FLOOR_MS = 5000
             def _top_refresh(manual=False, min_ms=None):
                 # ① 频率闸门。min_ms 由前端传入"面板实际生效的最小间隔"，
-                #    不能用程序默认值——用户在面板里填 1000 就是 1000，
-                #    用 4000 会把用户设置的无故拖慢。
+                #    前端已按反爬下限夹紧（>=5000ms）；这里再兜一道，防止
+                #    旧的残留 frame 传入异常小值绕过夹紧、重新触发封禁。
                 try:
                     _min_ms = float(min_ms if min_ms is not None
                                      else (cfg.get("refreshMinMs") or 0))
                 except Exception:
                     _min_ms = 0.0
+                if not manual and _min_ms < _ANTI_CRAWL_FLOOR_MS:
+                    _min_ms = _ANTI_CRAWL_FLOOR_MS
                 _now = time.time()
                 if not manual and _min_ms > 0 and _refresh_gate["at"]:
                     _gap_ms = (_now - _refresh_gate["at"]) * 1000.0
@@ -4369,6 +4550,17 @@ def run_account(key, cfg, stop_event, headless=False):
                                            f"以面板填写值为准）"
                     log(acc, f"ℹ 实际生效刷新间隔 {_eff.get('min')}~{_eff.get('max')}ms"
                              f" · 扫描周期 {_eff.get('scan')}ms{_src}")
+                    # V-0.0.7 反爬：明确打印反爬策略已启用，便于确认防封禁生效
+                    _anti = injected_frame.evaluate(
+                        "() => window.__BJH_CFG__ ? {on: window.__BJH_CFG__.antiCrawlEnabled, "
+                        "floor: window.__BJH_CFG__.refreshFloorMs, n: window.__BJH_CFG__.restEveryN, "
+                        "r0: window.__BJH_CFG__.restMinMs, r1: window.__BJH_CFG__.restMaxMs, "
+                        "p0: window.__BJH_CFG__.pauseMinMs, p1: window.__BJH_CFG__.pauseMaxMs} : null")
+                    if _anti and _anti.get('on'):
+                        log(acc, f"🛡 反爬保护已启用：间隔下限 {_anti.get('floor')}ms · "
+                                 f"每次刷新后停顿 {_anti.get('p0')}~{_anti.get('p1')}ms · "
+                                 f"每 {_anti.get('n')} 次休息 "
+                                 f"{round((_anti.get('r0') or 0)/1000)}~{round((_anti.get('r1') or 0)/1000)} 秒")
             except Exception:
                 pass
             log(acc, "✔ 已启动自动刷新抢单；抢单面板在页面内，Alt+S 启停 / Alt+R 刷新 / Alt+G 抢单")
@@ -4381,6 +4573,7 @@ def run_account(key, cfg, stop_event, headless=False):
             last_stats_check = 0
             last_stats_signature = None
             last_no_order_log = 0
+            last_risk_rest_at = 0    # V-0.0.7 反爬：上次因风控强制休息的时刻（冷却用）
             grab_missing_since = 0   # 抢单页丢失起始时间（抢到单后跳到会话页时用）
             grab_restore_fail = 0    # 恢复抢单连续失败次数（退避用，避免疯狂开标签）
             # 会话页确认：启动时已存在的会话页记为"已知"，避免把历史会话误算成刚抢到
@@ -4642,6 +4835,22 @@ def run_account(key, cfg, stop_event, headless=False):
                                     log(acc, "ℹ 当前咨询抢单页显示「题目已被抢光 / 暂无订单」，"
                                              "属于真实无单状态（非程序故障）。程序正按你的要求持续刷新抢单，"
                                              "一旦有新题目会立即抢单。")
+                                # ★ V-0.0.7 反爬：页面出现平台风控/封禁提示 → 强制长休息 + 语音提示。
+                                # 用强信号词（访问频繁/操作频繁/验证/封禁/限制），避免"暂无/抢光"等
+                                # 正常空状态误触发。冷却 5 分钟，避免同一提示反复触发。
+                                _risk_words = ('访问频繁', '操作频繁', '请求频繁', '过于频繁',
+                                               '系统繁忙', '请稍后再试', '已被限制', '封禁', '黑名单')
+                                _risk_hit = [k for k in _risk_words if k in idle]
+                                if _risk_hit and time.time() - last_risk_rest_at >= 300:
+                                    try:
+                                        _forced = cur_fr.evaluate(
+                                            "() => window.__bjhRiskRest ? window.__bjhRiskRest('平台风控提示') : false")
+                                    except Exception:
+                                        _forced = False
+                                    if _forced:
+                                        last_risk_rest_at = time.time()
+                                        log(acc, "🛡 检测到平台风控/封禁提示（" + "/".join(_risk_hit)
+                                                 + "），已强制进入反爬长休息并语音提示")
                                 for h in diag.get('hits', [])[:6]:
                                     log(acc, f"    候选: '{h.get('t')}' cls={h.get('cls')} 可见={h.get('vis')}")
                                 # 面板日志已通过 __bjhPanelLog 实时同步到后台（带时刻），
@@ -4895,9 +5104,9 @@ def main():
     # 刷新间隔：不显式指定时用程序默认值（面板上次填写值优先级更高，见 JS 侧合并顺序）；
     # 显式指定（--interval-min/--interval-max）则以命令行为准，避免"程序跑得比设定快"。
     ap.add_argument("--interval-min", type=int, default=None,
-                    help="刷新最小间隔 ms（不填则用面板上次填写值，兜底 4000）")
+                    help="刷新最小间隔 ms（不填则用面板上次填写值，兜底 5000；V-0.0.7 反爬下限）")
     ap.add_argument("--interval-max", type=int, default=None,
-                    help="刷新最大间隔 ms（不填则用面板上次填写值，兜底 8000）")
+                    help="刷新最大间隔 ms（不填则用面板上次填写值，兜底 9000；V-0.0.7 反爬下限）")
     ap.add_argument("--scan", type=int, default=160, help="抢单扫描周期 ms（V-0.0.55 由 250 收紧）")
     ap.add_argument("--cooldown", type=int, default=600, help="抢单冷却 ms（V-0.0.55 由 1200 收紧）")
     ap.add_argument("--grab-delay", type=int, default=30, help="发现后延迟点击 ms（V-0.0.55 由 100 收紧）")
@@ -4911,10 +5120,12 @@ def main():
     # 是否显式指定了刷新间隔：显式指定时命令行优先于"面板上次填写值"
     global interval_explicit
     interval_explicit = (ns.interval_min is not None) or (ns.interval_max is not None)
+    # V-0.0.7 反爬：兜底值抬到 5000~9000ms（与 JS 默认值一致），
+    # 即便 localStorage 被清空也不会退回会触发封禁的高频刷新。
     if ns.interval_min is None:
-        ns.interval_min = 4000
+        ns.interval_min = 5000
     if ns.interval_max is None:
-        ns.interval_max = 8000
+        ns.interval_max = 9000
     if ns.interval_max < ns.interval_min:
         ns.interval_max = ns.interval_min
 
