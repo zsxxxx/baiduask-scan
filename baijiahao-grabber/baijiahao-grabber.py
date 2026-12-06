@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.24"
+VERSION = "0.0.25"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1317,7 +1317,7 @@ JS_CORE = r"""
 
     const $ = (id) => document.getElementById(id);
 
-    /* ---------- 面板定位：默认左侧吸顶，可拖拽，位置持久化 ---------- */
+    /* ---------- 面板定位：默认右侧吸顶（避开左侧主导航），可拖拽，位置持久化 ---------- */
     // 换 key 让老版本的"顶部居中"坐标失效；用户后续拖动仍会保存新位置。
     const POS_KEY = '__BJH_GRABBER_POS_V3__';
     const FOLD_KEY = '__BJH_GRABBER_FOLD__';
@@ -1821,7 +1821,7 @@ TOP_PANEL_JS = r"""
 
   const $ = (id) => document.getElementById(id);
 
-  /* ---------- 定位：默认左侧吸顶，可拖拽，位置持久化 ---------- */
+  /* ---------- 定位：默认右侧吸顶（避开左侧主导航），可拖拽，位置持久化 ---------- */
   function applyPos() {
     let pos = null;
     try { pos = JSON.parse(localStorage.getItem(POS_KEY) || 'null'); } catch (e) {}
@@ -5165,8 +5165,8 @@ def run_account(key, cfg, stop_event, headless=False):
 
             # 在顶层页面注入可视面板（可拖到屏幕最顶端，不受 iframe 边界限制）
             try:
-                # 每次启动清掉上次持久化的面板位置，恢复默认左侧吸顶——
-                # 否则上次的居中/右侧位置会浮在咨询消息页的聊天/发送区上遮住功能。
+                # 每次启动清掉上次持久化的面板位置，恢复默认右侧吸顶（V-0.0.24 起）——
+                # 默认右侧顶部避开左侧主导航菜单；否则残留位置会浮在咨询消息页聊天/发送区上遮住功能。
                 page.evaluate("() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); localStorage.removeItem('__BJH_GRABBER_POS_V2__'); localStorage.removeItem('__BJH_GRABBER_POS_V3__'); } catch(e){} }")
                 # 写入账号类型到同源 localStorage：抢单页顶层、抢单 iframe、
                 # 抢到单后新开的会话页三者同源共享，语音播报的前缀（「教育账号」
@@ -5177,7 +5177,7 @@ def run_account(key, cfg, stop_event, headless=False):
                         "(t) => { try { localStorage.setItem('__BJH_ACCOUNT_TYPE__', t); } catch(e){} }",
                         _acc_type)
                 page.evaluate(TOP_PANEL_JS)
-                log(acc, f"✔ 顶层抢单面板已就绪（默认左侧吸顶，可拖动/折叠）"
+                log(acc, f"✔ 顶层抢单面板已就绪（默认右侧吸顶，不遮挡左侧菜单，可拖动/折叠）"
                          + (f" · 播报账号类型：{_acc_type}账号" if _acc_type else ""))
             except Exception as e:
                 log(acc, f"顶层面板注入失败：{str(e)[:80]}")
@@ -5778,7 +5778,7 @@ def run_account(key, cfg, stop_event, headless=False):
                                         # 进入抢单页：Firefox 走 PC 三步流程，Chrome 直达
                                         _gp, _gf = enter_grab_view(ctx, newpage, acc, grab_url, timeout=25)
                                         if _gf is not None:
-                                            # 面板恢复左侧吸顶，不遮挡会话页功能
+                                            # 面板恢复默认右侧吸顶，不遮挡左侧菜单与会话页功能
                                             try:
                                                 _gp.evaluate(
                                                     "() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); "
