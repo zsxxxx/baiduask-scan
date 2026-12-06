@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.31"
+VERSION = "0.0.32"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -147,7 +147,9 @@ JS_CORE = r"""
   const CFG_KEY = '__BJH_GRABBER_CFG__';
   // V-0.0.7 反爬：v3 存过被激进刷新的间隔（100~2000ms，1 秒刷好几次），
   // 这是触发平台反爬封禁的直接原因。升级到 v4 丢弃旧间隔，强制重建为反爬安全值。
-  const CFG_VER = 4;
+  // V-0.0.32：用户明确要求可自行调小间隔（知情同意封号风险）→ 升 v5 丢弃被旧下限
+  //   夹成 5000 的间隔值，重建为默认 5000~9000；下限本身降到 1000（防0值卡死底线）。
+  const CFG_VER = 5;
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(CFG_KEY) || '{}') || {}; } catch (e) {}
   if (saved._v !== CFG_VER) {
@@ -163,14 +165,17 @@ JS_CORE = r"""
     // V-0.0.7 反爬：默认间隔增大（原 100~2000ms 1 秒刷多次 → 触发封禁）。
     refreshMinMs: 5000,
     refreshMaxMs: 9000,
-    // ★ 反爬节流策略（V-0.0.7，防封禁）
+    // ★ 反爬节流策略（V-0.0.7 建立，V-0.0.32 按用户要求放宽下限）
     // ① antiCrawlEnabled：总开关；开启后下面策略全部生效
-    // ② refreshFloorMs：刷新间隔硬下限——无论面板/命令行填多小，实际间隔不会低于此值
+    // ② refreshFloorMs：刷新间隔硬下限——V-0.0.32 由 5000 降到 1000ms。
+    //    V-0.0.32 用户明确选择"放开到可改更小"并知情同意封号风险，
+    //    故只保留 1000ms 防 0 值卡死底线，其余大小由用户自行决定；
+    //    默认间隔仍是 5000~9000（不主动填就不会跑高频）。
     // ③ restEveryN：每刷 N 次进入一次长休息
     // ④ restMinMs/restMaxMs：长休息随机区间（默认 2~5 分钟）
     // ⑤ pauseMinMs/pauseMaxMs：每次刷新后的随机停顿（秒级，叠加在间隔上）
     antiCrawlEnabled: true,
-    refreshFloorMs: 5000,
+    refreshFloorMs: 1000,   // V-0.0.32：5000→1000（用户知情同意后放开）
     restEveryN: 10,
     restMinMs: 120000,
     restMaxMs: 300000,
@@ -241,7 +246,7 @@ JS_CORE = r"""
   // 否则用户/旧配置填了小间隔会从面板路径绕过硬下限重新触发封禁。
   function clampAntiCrawl() {
     if (!cfg.antiCrawlEnabled) return false;
-    const floor = Math.max(1000, Number(cfg.refreshFloorMs) || 5000);
+    const floor = Math.max(1000, Number(cfg.refreshFloorMs) || 1000);  // V-0.0.32: 兜底 5000→1000
     const oldMin = Number(cfg.refreshMinMs), oldMax = Number(cfg.refreshMaxMs);
     if (oldMin < floor) cfg.refreshMinMs = floor;
     if (oldMax < floor) cfg.refreshMaxMs = floor;
@@ -1283,6 +1288,9 @@ JS_CORE = r"""
   #bjhGPause{background:#c9912f;color:#fff;}
   #bjhGEnd{background:#5a6472;color:#fff;}
   #bjhGQuit{background:#b23b3b;color:#fff;}
+  /* V-0.0.32：高频刷新封号风险提示（间隔<5000ms时显示） */
+  .bjh-g-risk{background:#3a2410;border:1px solid #8a5a1f;color:#ffb35c;
+    border-radius:5px;padding:5px 7px;margin:-3px 0 8px;font-size:10px;line-height:1.5;}
   /* V-0.0.31：标题栏常驻退出按钮——面板默认折叠时也能一键退出，不必先展开 */
   #bjhGQuitTop{background:#b23b3b;color:#fff;border:0;border-radius:4px;
     font-size:11px;font-weight:700;padding:2px 6px;cursor:pointer;margin-left:2px;}
@@ -1423,8 +1431,9 @@ JS_CORE = r"""
 
     function syncCfg() {
       cfg.enabled = $('bjhGEnabled').checked;
-      cfg.refreshMinMs = Math.max(1, Number($('bjhGMinMs').value) || 4000);
-      cfg.refreshMaxMs = Math.max(cfg.refreshMinMs, Number($('bjhGMaxMs').value) || 8000);
+      // V-0.0.32：清空兜底 4000/8000 → 1000/1000（与放开后的下限一致）
+      cfg.refreshMinMs = Math.max(1, Number($('bjhGMinMs').value) || 1000);
+      cfg.refreshMaxMs = Math.max(cfg.refreshMinMs, Number($('bjhGMaxMs').value) || 1000);
       // V-0.0.7 反爬：面板填太小也强制回弹到下限，并把回弹后的真实值写回输入框，
       // 否则用户看到"填 100 却在跑 5000"的错觉（历史 bug）。
       if (clampAntiCrawl()) {
@@ -1662,8 +1671,9 @@ JS_CORE = r"""
       case 'grab': tryGrab(true); break;
       case 'setCfg':
         cfg.enabled = !!c.enabled;
-        cfg.refreshMinMs = Math.max(1, Number(c.refreshMinMs) || 4000);
-        cfg.refreshMaxMs = Math.max(cfg.refreshMinMs, Number(c.refreshMaxMs) || 8000);
+        // V-0.0.32：清空兜底 4000/8000 → 1000/1000（与放开后的下限一致）
+        cfg.refreshMinMs = Math.max(1, Number(c.refreshMinMs) || 1000);
+        cfg.refreshMaxMs = Math.max(cfg.refreshMinMs, Number(c.refreshMaxMs) || 1000);
         // V-0.0.7 反爬：顶层面板 setCfg 同样强制回弹到硬下限
         clampAntiCrawl();
         cfg.autoGrab = !!c.autoGrab;
@@ -1817,6 +1827,9 @@ TOP_PANEL_JS = r"""
   #bjhGPause{background:#c9912f;color:#fff;}
   #bjhGEnd{background:#5a6472;color:#fff;}
   #bjhGQuit{background:#b23b3b;color:#fff;}
+  /* V-0.0.32：高频刷新封号风险提示（间隔<5000ms时显示） */
+  .bjh-g-risk{background:#3a2410;border:1px solid #8a5a1f;color:#ffb35c;
+    border-radius:5px;padding:5px 7px;margin:-3px 0 8px;font-size:10px;line-height:1.5;}
   /* V-0.0.31：标题栏常驻退出按钮——面板默认折叠时也能一键退出，不必先展开 */
   #bjhGQuitTop{background:#b23b3b;color:#fff;border:0;border-radius:4px;
     font-size:11px;font-weight:700;padding:2px 6px;cursor:pointer;margin-left:2px;}
@@ -1850,9 +1863,10 @@ TOP_PANEL_JS = r"""
     <div class="bjh-g-body" id="bjhGBody">
       <label class="bjh-g-row"><span>自动运行</span><input type="checkbox" id="bjhGEnabled"></label>
       <div class="bjh-g-row"><span>刷新间隔(ms)</span><span>
-        <input type="number" id="bjhGMinMs" min="1" step="100"> ~
-        <input type="number" id="bjhGMaxMs" min="1" step="100">
+        <input type="number" id="bjhGMinMs" min="1000" step="100"> ~
+        <input type="number" id="bjhGMaxMs" min="1000" step="100">
       </span></div>
+      <div class="bjh-g-risk" id="bjhGRisk" style="display:none">⚠ 间隔低于 5000ms 属高频刷新，有被平台风控封禁的风险（历史教育账号曾被封一天），请谨慎</div>
       <label class="bjh-g-row"><span>自动抢单</span><input type="checkbox" id="bjhGAutoGrab"></label>
       <label class="bjh-g-row"><span>提示音</span><input type="checkbox" id="bjhGSound"></label>
       <label class="bjh-g-row"><span>语音播报</span><input type="checkbox" id="bjhGVoice"></label>
@@ -2359,13 +2373,17 @@ TOP_PANEL_JS = r"""
       $('bjhGEnabled').checked = !!c.enabled;
       $('bjhGMinMs').value = c.refreshMinMs;
       $('bjhGMaxMs').value = c.refreshMaxMs;
+      // V-0.0.32：从 cfg 回填时也同步风险提示
+      const _riskEl2 = $('bjhGRisk');
+      if (_riskEl2) _riskEl2.style.display = (Number(c.refreshMinMs) < 5000) ? '' : 'none';
       $('bjhGAutoGrab').checked = !!c.autoGrab;
       $('bjhGSound').checked = !!c.sound;
       if ($('bjhGVoice')) $('bjhGVoice').checked = !!c.voice;
     }
     // V-0.0.7 反爬：缓存 iframe 侧实际生效的下限，供本地 syncCfg 回弹输入框
     if (st.cfg) {
-      window.__bjhFloor = Math.max(1000, Number(st.cfg.refreshFloorMs) || 5000);
+      // V-0.0.32：floor 兜底 5000→1000，与放开后的下限一致
+      window.__bjhFloor = Math.max(1000, Number(st.cfg.refreshFloorMs) || 1000);
       window.__bjhAntiOn = !!st.cfg.antiCrawlEnabled;
     }
   }
@@ -2432,16 +2450,21 @@ TOP_PANEL_JS = r"""
   // 控件变化 → 通知 iframe；标记用户已改动，避免被状态回推覆盖
   function syncCfg() {
     window.__bjhCfgTouched = true;
-    let minMs = Math.max(1, Number($('bjhGMinMs').value) || 4000);
-    let maxMs = Math.max(minMs, Number($('bjhGMaxMs').value) || 8000);
+    // V-0.0.32：清空兜底 4000/8000 → 1000/1000（与放开后的下限一致）
+    let minMs = Math.max(1, Number($('bjhGMinMs').value) || 1000);
+    let maxMs = Math.max(minMs, Number($('bjhGMaxMs').value) || 1000);
     // V-0.0.7 反爬：顶层本地也按 iframe 下限回弹，保证输入框显示 = 实际生效值
+    // V-0.0.32：floor 兜底 5000→1000（用户知情同意放开下限）
     if (window.__bjhAntiOn !== false) {
-      const floor = Math.max(1000, Number(window.__bjhFloor) || 5000);
+      const floor = Math.max(1000, Number(window.__bjhFloor) || 1000);
       if (minMs < floor) minMs = floor;
       if (maxMs < floor) maxMs = floor;
       if (String($('bjhGMinMs').value) !== String(minMs)) $('bjhGMinMs').value = minMs;
       if (String($('bjhGMaxMs').value) !== String(maxMs)) $('bjhGMaxMs').value = maxMs;
     }
+    // V-0.0.32：间隔 <5000ms 显示高频封号风险提示
+    const _riskEl = $('bjhGRisk');
+    if (_riskEl) _riskEl.style.display = (minMs < 5000) ? '' : 'none';
     send('setCfg', {
       enabled: $('bjhGEnabled').checked,
       refreshMinMs: minMs,
@@ -4935,8 +4958,10 @@ def run_account(key, cfg, stop_event, headless=False):
             _refresh_target_cache = {"target": None, "fails": 0}
 
             # V-0.0.7 反爬：Python 侧兜底硬下限（防旧 frame 绕过前端夹紧）。
-            # 教育账号曾因 100~2000ms 高频刷新被封禁一天，这里对非手动刷新强制 >= 5 秒。
-            _ANTI_CRAWL_FLOOR_MS = 5000
+            # 教育账号曾因 100~2000ms 高频刷新被封禁一天，原下限 5000ms。
+            # V-0.0.32：用户明确选择"放开到可改更小"并知情同意封号风险，
+            #   下限由 5000 → 1000ms（仅防 0 值卡死），其余由用户自行决定。
+            _ANTI_CRAWL_FLOOR_MS = 1000
 
             # ★ V-0.0.28 决定性修复：服务【绝不主动切换前台 tab】。
             # ── 真实浏览器取证（连接真实登录态 Chrome + CDP，非模拟）决定性发现 ──
@@ -6167,9 +6192,9 @@ def main():
     # 刷新间隔：不显式指定时用程序默认值（面板上次填写值优先级更高，见 JS 侧合并顺序）；
     # 显式指定（--interval-min/--interval-max）则以命令行为准，避免"程序跑得比设定快"。
     ap.add_argument("--interval-min", type=int, default=None,
-                    help="刷新最小间隔 ms（不填则用面板上次填写值，兜底 5000；V-0.0.7 反爬下限）")
+                    help="刷新最小间隔 ms（不填则用面板上次填写值，兜底 5000；V-0.0.32 下限放宽到 1000，填更小有封号风险）")
     ap.add_argument("--interval-max", type=int, default=None,
-                    help="刷新最大间隔 ms（不填则用面板上次填写值，兜底 9000；V-0.0.7 反爬下限）")
+                    help="刷新最大间隔 ms（不填则用面板上次填写值，兜底 9000；V-0.0.32 下限放宽到 1000）")
     ap.add_argument("--scan", type=int, default=160, help="抢单扫描周期 ms（V-0.0.55 由 250 收紧）")
     ap.add_argument("--cooldown", type=int, default=600, help="抢单冷却 ms（V-0.0.55 由 1200 收紧）")
     ap.add_argument("--grab-delay", type=int, default=30, help="发现后延迟点击 ms（V-0.0.55 由 100 收紧）")
