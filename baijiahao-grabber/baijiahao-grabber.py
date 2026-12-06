@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.20"
+VERSION = "0.0.21"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3562,10 +3562,6 @@ def _cdp_maximize_all(ctx, acc, u, hwnds):
     done = False
     if acc.get("_browser", "chrome") == "firefox":
         return False
-    # Win32 真实判据：最小化 或 未最大化，都需要处理
-    need = any((u.IsIconic(h) or not u.IsZoomed(h)) for h in hwnds)
-    if not need:
-        return False
     seen = set()
     try:
         for pg in ctx.pages:
@@ -3580,15 +3576,19 @@ def _cdp_maximize_all(ctx, acc, u, hwnds):
                 seen.add(wid)
                 bounds = ses.send("Browser.getWindowBounds", {"windowId": wid})
                 cur = (bounds.get("bounds") or {}).get("windowState")
+                # V-0.0.21 防抖关键：以【该窗口自己的 CDP windowState】为准，
+                # 只有不是 maximized 才动手。已是 maximized 的窗口【零动作】——
+                # 绝不再 normal→maximized 重设（V-0.0.20 用全局 need 门禁，只要有
+                # 一个窗口未最大化就对所有窗口重设，导致已最大化窗口反复被重设抖动）。
                 if cur == "maximized":
-                    # CDP 说已最大化，但 Win32 判据说需要 → 状态不同步，
-                    # 强制先 normal 再 maximized 重设一次（幂等重设无副作用）
-                    ses.send("Browser.setWindowBounds", {
-                        "windowId": wid, "bounds": {"windowState": "normal"}})
-                elif cur in ("minimized", "fullscreen"):
+                    continue
+                if cur in ("minimized", "fullscreen"):
                     # ★ 关键：最小化/全屏必须先 normal 还原，不能直接 maximized
+                    # （CDP 明确报错：To maximize a minimized/fullscreen window,
+                    #   first restore it）
                     ses.send("Browser.setWindowBounds", {
                         "windowId": wid, "bounds": {"windowState": "normal"}})
+                # cur == normal（还原态）或其它：直接 maximized
                 ses.send("Browser.setWindowBounds", {
                     "windowId": wid, "bounds": {"windowState": "maximized"}})
                 done = True
