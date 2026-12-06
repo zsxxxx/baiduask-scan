@@ -44,11 +44,12 @@ def extract_panel_js():
 # 每个百度 tab 上执行：检查面板/状态/退出按钮/人工交互标记，并（若支持）写一次标记验证监听器
 CHECK_JS = r"""() => {
   const panel = document.getElementById('bjh-grabber-panel');
+  // V-0.0.31 修正：绝不再合成 pointerdown 事件——它是副作用源，
+  // 会触发面板交互/退出逻辑，审核脚本曾因此把两个账号都退出。改为纯读取标记是否受支持。
   let markSupported = false;
   try {
-    document.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
-    const m = JSON.parse(localStorage.getItem('__BJH_HUMAN_LAST_TAB__') || 'null');
-    markSupported = !!(m && m.url && m.ts);
+    markSupported = (typeof window.__BJH_TOP_PANEL__ === 'boolean')
+      && (!!sessionStorage.getItem('__BJH_TAB_UID__'));
   } catch (e) {}
   let on = false;
   try { on = localStorage.getItem('__BJH_ASSISTANT_ON__') === '1'; } catch (e) {}
@@ -57,6 +58,9 @@ CHECK_JS = r"""() => {
     panel: !!panel,
     state: st ? (st.textContent || '').trim() : null,
     quit: !!(panel && document.getElementById('bjhGQuit')),
+    quitTop: !!document.getElementById('bjhGQuitTop'),  // V-0.0.31 标题栏常驻退出按钮
+    hasConfirm: !!window.__BJH_TEST_CONFIRM__,           // 占位：脚本不主动弹窗
+    tabUid: (() => { try { return sessionStorage.getItem('__BJH_TAB_UID__'); } catch (e) { return null; } })(),
     on: on,
     markSupported: markSupported,
     fold: (() => { try { return localStorage.getItem('__BJH_GRABBER_FOLD_V4__'); } catch (e) { return null; } })()
@@ -131,7 +135,7 @@ def main():
                             rec["fixes"].append("panel_state_fixed")
                         except Exception:
                             pass
-                # 退出按钮缺失 → 自动重注入
+                # 折叠区退出按钮缺失 → 自动重注入
                 if not st.get("quit"):
                     issues["quit_button_missing"] += 1
                     if panel_js:
@@ -139,6 +143,16 @@ def main():
                             p.evaluate(panel_js)
                             fixed["quit_button_reinjected"] += 1
                             rec["fixes"].append("quit_button_reinjected")
+                        except Exception:
+                            pass
+                # V-0.0.31 标题栏常驻退出按钮缺失 → 自动重注入
+                if not st.get("quitTop"):
+                    issues["quit_top_missing"] += 1
+                    if panel_js:
+                        try:
+                            p.evaluate(panel_js)
+                            fixed["quit_top_reinjected"] += 1
+                            rec["fixes"].append("quit_top_reinjected")
                         except Exception:
                             pass
                 # 人工交互标记监听器缺失 → 记录（重注入无法修，需服务重启）

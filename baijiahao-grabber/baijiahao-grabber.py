@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.30"
+VERSION = "0.0.31"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1283,6 +1283,9 @@ JS_CORE = r"""
   #bjhGPause{background:#c9912f;color:#fff;}
   #bjhGEnd{background:#5a6472;color:#fff;}
   #bjhGQuit{background:#b23b3b;color:#fff;}
+  /* V-0.0.31：标题栏常驻退出按钮——面板默认折叠时也能一键退出，不必先展开 */
+  #bjhGQuitTop{background:#b23b3b;color:#fff;border:0;border-radius:4px;
+    font-size:11px;font-weight:700;padding:2px 6px;cursor:pointer;margin-left:2px;}
   .bjh-g-log{height:96px;overflow:auto;background:#171a21;border:1px solid #303541;border-radius:6px;
     padding:5px 7px;font-size:10px;line-height:1.6;color:#98a1b0;}
   .bjh-g-log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -1749,15 +1752,25 @@ TOP_PANEL_JS = r"""
   const POS_KEY = '__BJH_GRABBER_POS_V4__';
   const FOLD_KEY = '__BJH_GRABBER_FOLD_V4__';
 
-  /* V-0.0.30：记录人工最后交互的标签页（真实 pointerdown/keydown 事件）。
+  /* V-0.0.31：记录人工最后交互的标签页（真实 pointerdown/keydown 事件）。
      不用 document.hasFocus()/visibilityState——多 tab 下二者恒为 True/visible，判据失效。
      服务开新抢单 tab 会被浏览器自动激活；开完后读取本标记把人工最后看的 tab 归位，
-     实现"人工介入停留在哪就默认在哪个页面"。只在开新 tab 时归位一次，日常刷新绝不调用。 */
+     实现"人工介入停留在哪就默认在哪个页面"。只在开新 tab 时归位一次，日常刷新绝不调用。
+     V-0.0.31 关键修复：写入每个 tab 独有的 sessionStorage id（__BJH_TAB_UID__），
+     Python 归位时按 uid 精确匹配【唯一】tab，杜绝多个相似 URL 造成归位错 tab/来回跳。 */
   try {
+    let _tabUid = null;
+    try {
+      _tabUid = sessionStorage.getItem('__BJH_TAB_UID__');
+      if (!_tabUid) {
+        _tabUid = String(Date.now()) + '-' + String(Math.random()).slice(2, 10);
+        sessionStorage.setItem('__BJH_TAB_UID__', _tabUid);
+      }
+    } catch (e) {}
     const markHuman = () => {
       try {
         localStorage.setItem('__BJH_HUMAN_LAST_TAB__',
-          JSON.stringify({ url: location.href, ts: Date.now() }));
+          JSON.stringify({ url: location.href, ts: Date.now(), uid: _tabUid }));
       } catch (e) {}
     };
     document.addEventListener('pointerdown', markHuman, true);
@@ -1804,6 +1817,9 @@ TOP_PANEL_JS = r"""
   #bjhGPause{background:#c9912f;color:#fff;}
   #bjhGEnd{background:#5a6472;color:#fff;}
   #bjhGQuit{background:#b23b3b;color:#fff;}
+  /* V-0.0.31：标题栏常驻退出按钮——面板默认折叠时也能一键退出，不必先展开 */
+  #bjhGQuitTop{background:#b23b3b;color:#fff;border:0;border-radius:4px;
+    font-size:11px;font-weight:700;padding:2px 6px;cursor:pointer;margin-left:2px;}
   .bjh-g-log{height:96px;overflow:auto;background:#171a21;border:1px solid #303541;border-radius:6px;
     padding:5px 7px;font-size:10px;line-height:1.6;color:#98a1b0;}
   .bjh-g-log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -1828,6 +1844,7 @@ TOP_PANEL_JS = r"""
       <span class="bjh-g-dot" id="bjhGDot"></span>
       <b>抢单助手</b>
       <span class="bjh-g-state" id="bjhGState">已停止</span>
+      <button id="bjhGQuitTop" title="退出本账号抢单服务">退出</button>
       <span class="bjh-g-min" id="bjhGMin">－</span>
     </div>
     <div class="bjh-g-body" id="bjhGBody">
@@ -1860,6 +1877,33 @@ TOP_PANEL_JS = r"""
 
   const $ = (id) => document.getElementById(id);
 
+  /* V-0.0.31：退出本账号——去掉原生 confirm（会弹窗、时序卡住导致"点了没退出"）。
+     改为 3 秒内连续点两次确认：第一次按钮变"再点一次确认退出"，第二次真正退出。
+     纯界面交互、无弹窗，两个退出入口（标题栏 + 折叠区）共用。 */
+  let _quitArmedAt = 0;
+  function doQuit() {
+    const now = Date.now();
+    if (now - _quitArmedAt > 3000) {
+      _quitArmedAt = now;
+      const btns = [$('bjhGQuit'), $('bjhGQuitTop')].filter(Boolean);
+      btns.forEach(b => { b.textContent = '再点一次确认'; b.style.background = '#ff8a3d'; });
+      try { annStop('3 秒内再点一次退出以确认'); } catch (e) {}
+      setTimeout(() => {
+        if (Date.now() - _quitArmedAt >= 3000) {
+          btns.forEach(b => {
+            if (b.id === 'bjhGQuit') b.textContent = '退出本账号';
+            else b.textContent = '退出';
+            b.style.background = '#b23b3b';
+          });
+        }
+      }, 3100);
+      return;
+    }
+    _quitArmedAt = 0;
+    try { annStop('本账号服务正在退出…'); } catch (e) {}
+    try { if (window.__bjhQuit) window.__bjhQuit(); } catch (e) {}
+  }
+
   /* ---------- 定位：默认左侧吸顶+折叠（V-0.0.26 用户明确要求），可拖拽，位置持久化 ---------- */
   function applyPos() {
     let pos = null;
@@ -1889,6 +1933,7 @@ TOP_PANEL_JS = r"""
   (function makeDraggable() {
     const head = $('bjhGHead');
     const foldBtn = $('bjhGMin');
+    const quitTop = $('bjhGQuitTop');
     let dragging = false, sx = 0, sy = 0, bl = 0, bt = 0;
 
     function toggleFold() {
@@ -1901,6 +1946,11 @@ TOP_PANEL_JS = r"""
     // 双保险 1：+/－ 符号独立点击，完全不受拖拽逻辑影响
     foldBtn.addEventListener('mousedown', (e) => e.stopPropagation());
     foldBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleFold(); });
+    // V-0.0.31：标题栏退出按钮独立点击，不触发拖拽（与折叠按钮同款双保险）
+    if (quitTop) {
+      quitTop.addEventListener('mousedown', (e) => e.stopPropagation());
+      quitTop.addEventListener('click', (e) => { e.stopPropagation(); doQuit(); });
+    }
 
     head.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
@@ -2425,14 +2475,11 @@ TOP_PANEL_JS = r"""
     syncCfg();          // setCfg(enabled=false) 会触发 stop
     send('stop');       // 兜底：确保停止
   });
-  // V-0.0.30：退出本账号服务——只终止当前账号线程，另一账号不受影响。
+  // V-0.0.31：退出本账号服务——只终止当前账号线程，另一账号不受影响。
+  // 去掉原生 confirm（弹窗导致"点了没退出"），改用 doQuit 的双击确认。
   // 空值保护：旧版本面板 DOM 残留时按钮可能不存在，绝不能让整个脚本中断。
   const _quitBtn = $('bjhGQuit');
-  if (_quitBtn) _quitBtn.addEventListener('click', () => {
-    if (!window.confirm('确定退出该账号的抢单服务吗？\n本账号将停止，另一账号不受影响。')) return;
-    try { annStop('本账号服务正在退出…'); } catch (e) {}
-    try { if (window.__bjhQuit) window.__bjhQuit(); } catch (e) {}
-  });
+  if (_quitBtn) _quitBtn.addEventListener('click', doQuit);
 
   // 热键（顶层页面焦点时）
   document.addEventListener('keydown', (e) => {
@@ -4949,18 +4996,39 @@ def run_account(key, cfg, stop_event, headless=False):
                     if _ts <= 0 or (time.time() * 1000 - _ts) > 300000:
                         return False
                     _url = str(_mark.get("url") or "").strip()
-                    if not _url:
-                        return False
-                    for _pg in ctx.pages:
-                        if _pg.is_closed():
-                            continue
-                        _pu = pg_url(_pg)
-                        if not _pu or 'grabbing-orders' in _pu:
-                            continue
-                        if _pu == _url or _url in _pu or _pu in _url:
-                            _pg.bring_to_front()
-                            log(acc, f"↩ 已归位人工最后查看的页面（{_pu[:60]}），不在 tab 间来回跳转")
-                            return True
+                    _uid = str(_mark.get("uid") or "").strip()
+                    # ① V-0.0.31 首选：按 tab 唯一 uid 精确匹配（sessionStorage），
+                    #    多个相似 URL 的 tab 也不会归位错，杜绝来回跳。
+                    if _uid:
+                        for _pg in ctx.pages:
+                            if _pg.is_closed():
+                                continue
+                            _pu = pg_url(_pg)
+                            if not _pu or 'grabbing-orders' in _pu:
+                                continue
+                            try:
+                                _puid = _pg.evaluate(
+                                    "() => { try { return sessionStorage.getItem('__BJH_TAB_UID__'); } catch(e){ return null; } }")
+                            except Exception:
+                                _puid = None
+                            if _puid and str(_puid) == _uid:
+                                _pg.bring_to_front()
+                                log(acc, f"↩ 已按 tab 唯一标识归位人工最后查看的页面"
+                                         f"（{_pu[:50]}），不在 tab 间来回跳转")
+                                return True
+                    # ② 回退：无 uid（旧页面）时用 URL 严格相等，不再用双向包含
+                    #    （V-0.0.30 的 `_url in _pu or _pu in _url` 会误配相似 URL 的 tab）
+                    if _url:
+                        for _pg in ctx.pages:
+                            if _pg.is_closed():
+                                continue
+                            _pu = pg_url(_pg)
+                            if not _pu or 'grabbing-orders' in _pu:
+                                continue
+                            if _pu == _url:
+                                _pg.bring_to_front()
+                                log(acc, f"↩ 已按 URL 归位人工最后查看的页面（{_pu[:50]}）")
+                                return True
                 except Exception:
                     pass
                 return False
