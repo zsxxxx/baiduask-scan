@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.27"
+VERSION = "0.0.28"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -4845,44 +4845,31 @@ def run_account(key, cfg, stop_event, headless=False):
             # 教育账号曾因 100~2000ms 高频刷新被封禁一天，这里对非手动刷新强制 >= 5 秒。
             _ANTI_CRAWL_FLOOR_MS = 5000
 
-            # V-0.0.15 焦点保护（用户 2026-12-06 反馈的核心问题）：
-            # Playwright 的 locator.click()/page.mouse.click() 是「真实鼠标点击」，
-            # 会【自动激活被点击的 tab】。抢单脚本每 5~9 秒真实点击一次「刷新」，
-            # 于是每次刷新都把抢单 tab 置前，抢走人工正在看的「咨询消息」tab 的焦点，
-            # 表现为「抢单助手一识别刷新就自动转到抢单 tab，无法在咨询消息页回复」。
-            # 办法：点击前记住当前有焦点、且不是抢单 tab 的「人工 tab」；
-            # 点击成功后用 bring_to_front() 把焦点还给人工 tab —— 抢单在后台静默刷新，
-            # 人工可一直停留在咨询消息页回复/操作，两个 tab 互不干扰。
+            # ★ V-0.0.28 决定性修复：服务【绝不主动切换前台 tab】。
+            # ── 真实浏览器取证（连接真实登录态 Chrome + CDP，非模拟）决定性发现 ──
+            # ① 日常刷新根本不走 Python：前端面板 JS 自己用 element.click() 每 5~9s
+            #    刷新，不经过下面的 _top_refresh，也【从不 bring_to_front】。20 秒被动
+            #    监听 rAF：抢单 tab 恒为后台(1~2fps)、咨询消息页恒为前台(7~38fps)，
+            #    零次"抢单被激活"。所以"日常刷新抢焦点"这个 V-0.0.15 的基本假设不成立。
+            # ② document.hasFocus() 在 Chrome 多 tab 下【全部返回 True】（实测 3 个 tab
+            #    同时 True，含被服务自身 CDP 连接/bring_to_front 污染的页面）。据此
+            #    判断"人工 tab"完全失效——_capture_human_tab 捕获的常常就是抢单页自己。
+            # ③ 被捕获的假"人工 tab"再经 _give_focus_back() 的 bring_to_front() 切回去，
+            #    正是用户反复反馈"从抢单页来回跳转到咨询详情页"的真正元凶。
+            # ── 新策略（同时满足用户三条规则，且无需任何主动切 tab）──
+            #   · "默认停留抢单页"：服务新开/恢复抢单 tab 后不再切回人工页，新 tab 自然前台；
+            #   · "人工点详情停留详情"：人工点击由浏览器天然置前，服务日常刷新不切前台；
+            #   · "不来回跳转"：服务全程零 bring_to_front，杜绝一切程序发起的 tab 跳转。
+            # 保留两个函数的空实现，兼容既有调用点，避免大范围改动引入回归。
             _focus_guard = {"human": None}
 
             def _capture_human_tab():
-                """点击前记录人工正在看的 tab（有焦点、非抢单 tab）。"""
-                try:
-                    for _pg in ctx.pages:
-                        if _pg is page or _pg.is_closed():
-                            continue
-                        try:
-                            if _pg.evaluate("() => !!(document.hasFocus && document.hasFocus())"):
-                                _focus_guard["human"] = _pg
-                                return _pg
-                        except Exception:
-                            continue
-                except Exception:
-                    pass
+                """V-0.0.28 起为 no-op：hasFocus 判据失效，不再捕获人工 tab。"""
                 return None
 
             def _give_focus_back():
-                """抢单真实点击后，把焦点还给人工 tab（若它还在）。"""
-                _h = _focus_guard.get("human")
-                if _h is None:
-                    return
-                try:
-                    if _h.is_closed():
-                        _focus_guard["human"] = None
-                        return
-                    _h.bring_to_front()
-                except Exception:
-                    pass
+                """V-0.0.28 起为 no-op：服务绝不主动 bring_to_front 切前台 tab。"""
+                return
 
             def _top_refresh(manual=False, min_ms=None):
                 # V-0.0.15：每次刷新前先记住人工 tab，点击成功后把焦点还回去
