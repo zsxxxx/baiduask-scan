@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.25"
+VERSION = "0.0.26"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1317,10 +1317,10 @@ JS_CORE = r"""
 
     const $ = (id) => document.getElementById(id);
 
-    /* ---------- 面板定位：默认右侧吸顶（避开左侧主导航），可拖拽，位置持久化 ---------- */
-    // 换 key 让老版本的"顶部居中"坐标失效；用户后续拖动仍会保存新位置。
-    const POS_KEY = '__BJH_GRABBER_POS_V3__';
-    const FOLD_KEY = '__BJH_GRABBER_FOLD__';
+    /* ---------- 面板定位：默认左侧吸顶+折叠（V-0.0.26 用户明确要求），可拖拽，位置持久化 ---------- */
+    // 换 key V4 让旧版本的右侧/居中坐标失效；用户后续拖动仍保存新位置。
+    const POS_KEY = '__BJH_GRABBER_POS_V4__';
+    const FOLD_KEY = '__BJH_GRABBER_FOLD_V4__';
     function applyPos() {
       let pos = null;
       try { pos = JSON.parse(localStorage.getItem(POS_KEY) || 'null'); } catch (e) {}
@@ -1328,7 +1328,7 @@ JS_CORE = r"""
       const ph = p.offsetHeight || 300;
       const left = (pos && Number.isFinite(pos.left))
         ? Math.max(0, Math.min(pos.left, window.innerWidth - pw))
-        : Math.max(0, window.innerWidth - pw - 4);  // V-0.0.24 默认右侧，避开左侧主导航菜单
+        : 4;  // V-0.0.26 默认左侧吸顶（折叠态仅一条标题栏，不遮挡菜单主体）
       const top = (pos && Number.isFinite(pos.top))
         ? Math.max(0, Math.min(pos.top, window.innerHeight - 40))
         : 4;  // 屏幕最顶端
@@ -1338,9 +1338,10 @@ JS_CORE = r"""
     }
     applyPos();
 
-    // 折叠状态持久化：默认展开，用户手动折叠后重新注入仍保持
+    // 折叠状态持久化：V-0.0.26 默认折叠（只有一条标题栏，避免遮挡左侧菜单/底部发送区）。
+    // 只有用户主动点开（存 '0'=展开）才展开；'1' 或缺失都视为折叠。
     try {
-      if (localStorage.getItem(FOLD_KEY) === '1') {
+      if (localStorage.getItem(FOLD_KEY) !== '0') {
         $('bjhGBody').classList.add('hide');
         $('bjhGMin').textContent = '+';
       }
@@ -1726,8 +1727,8 @@ TOP_PANEL_JS = r"""
   if (window.__BJH_TOP_PANEL__) return;
   window.__BJH_TOP_PANEL__ = true;
 
-  const POS_KEY = '__BJH_GRABBER_POS_V3__';
-  const FOLD_KEY = '__BJH_GRABBER_FOLD__';
+  const POS_KEY = '__BJH_GRABBER_POS_V4__';
+  const FOLD_KEY = '__BJH_GRABBER_FOLD_V4__';
 
   const CSS = `
   #bjh-grabber-panel{position:fixed;width:268px;z-index:2147483646;
@@ -1821,7 +1822,7 @@ TOP_PANEL_JS = r"""
 
   const $ = (id) => document.getElementById(id);
 
-  /* ---------- 定位：默认右侧吸顶（避开左侧主导航），可拖拽，位置持久化 ---------- */
+  /* ---------- 定位：默认左侧吸顶+折叠（V-0.0.26 用户明确要求），可拖拽，位置持久化 ---------- */
   function applyPos() {
     let pos = null;
     try { pos = JSON.parse(localStorage.getItem(POS_KEY) || 'null'); } catch (e) {}
@@ -1829,7 +1830,7 @@ TOP_PANEL_JS = r"""
     const ph = p.offsetHeight || 300;
     const left = (pos && Number.isFinite(pos.left))
       ? Math.max(0, Math.min(pos.left, window.innerWidth - pw))
-      : Math.max(0, window.innerWidth - pw - 4);  // V-0.0.24 默认右侧，避开左侧主导航菜单
+      : 4;  // V-0.0.26 默认左侧吸顶（折叠态仅一条标题栏，不遮挡菜单主体）
     const top = (pos && Number.isFinite(pos.top))
       ? Math.max(0, Math.min(pos.top, window.innerHeight - 40))
       : 4;  // 屏幕最顶端（浏览器内容区顶部）
@@ -1838,8 +1839,10 @@ TOP_PANEL_JS = r"""
   }
   applyPos();
 
+  // V-0.0.26 默认折叠：只有一条 34px 标题栏，不遮挡左侧菜单主体/底部发送区。
+  // 只有用户主动点开（存 '0'=展开）才展开；'1' 或缺失都视为折叠。
   try {
-    if (localStorage.getItem(FOLD_KEY) === '1') {
+    if (localStorage.getItem(FOLD_KEY) !== '0') {
       $('bjhGBody').classList.add('hide');
       $('bjhGMin').textContent = '+';
     }
@@ -3385,6 +3388,10 @@ def maximize_and_fullscreen(ctx, acc):
                 return
             for h in hwnds:
                 try:
+                    # V-0.0.26 问题4：跳过用户主动最小化的窗口，否则 MoveWindow
+                    # 会把最小化窗口强行摆回屏幕、变相取消最小化。
+                    if u.IsIconic(h):
+                        continue
                     u.MoveWindow(h, wa_l, wa_t, wa_r - wa_l, wa_b - wa_t, True)
                 except Exception:
                     pass
@@ -3414,6 +3421,10 @@ def maximize_and_fullscreen(ctx, acc):
                             if not wid or wid in seen_windows:
                                 continue
                             seen_windows.add(wid)
+                            # V-0.0.26 问题4：用户主动最小化的窗口一律尊重，绝不拉回。
+                            bds = ses.send("Browser.getWindowBounds", {"windowId": wid})
+                            if (bds.get("bounds") or {}).get("windowState") == "minimized":
+                                continue
                             ses.send("Browser.setWindowBounds", {
                                 "windowId": wid,
                                 "bounds": {"windowState": "maximized"}
@@ -3429,6 +3440,9 @@ def maximize_and_fullscreen(ctx, acc):
             # 导致右侧留白、底部被任务栏裁切。
             for h in hwnds:
                 try:
+                    # V-0.0.26 问题4：用户主动最小化(IsIconic)的窗口必须尊重，不拉回。
+                    if u.IsIconic(h):
+                        continue
                     u.ShowWindow(h, 3)   # SW_MAXIMIZE
                     u.SetForegroundWindow(h)
                 except Exception:
@@ -3562,6 +3576,19 @@ def _cdp_maximize_all(ctx, acc, u, hwnds):
     done = False
     if acc.get("_browser", "chrome") == "firefox":
         return False
+    # ★ V-0.0.26 决定性修复（真实浏览器取证 v26_forensics.py ②b 复现的 FAIL）：
+    #   CDP 的 windowState【滞后于】Win32 IsIconic——窗口被用户点最小化后，
+    #   CDP getWindowBounds 仍报 normal/maximized，于是下面 cur 不是 "minimized"，
+    #   会执行 setWindowBounds(maximized) 把最小化窗口强行拉回 → 用户"无法最小化"。
+    #   V-0.0.24 只判 CDP cur=="minimized" 根本拦不住这个滞后窗口。
+    #   修复：以 Win32 IsIconic 为权威——只要本账号存在被用户最小化的窗口，
+    #   本轮对所有窗口一律零动作（程序从不主动最小化，这必是用户意图，必须尊重）。
+    #   代价仅是本轮不校准其它窗口，用户还原后下一拍 watchdog 立即恢复最大化。
+    try:
+        if any(u.IsIconic(h) for h in hwnds):
+            return False
+    except Exception:
+        pass
     seen = set()
     try:
         for pg in ctx.pages:
@@ -3642,6 +3669,20 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
 
         try:
             u.EnumWindows(EnumWindowsProc(cb), 0)
+        except Exception:
+            pass
+
+        # ★ V-0.0.26 问题4决定性修复（真实浏览器取证 ②b 复现）：
+        #   用户主动最小化窗口后，CDP windowState 滞后 + 步骤③ set_viewport_size 的
+        #   Playwright 副作用（会自动还原并最大化窗口）都会把最小化窗口强行拉回，
+        #   逐步骤加 IsIconic 守卫仍会漏（page 与 hwnd 映射不可靠）。
+        #   最可靠：只要本账号【任一窗口处于最小化 IsIconic】，整个 watchdog 本轮
+        #   一律零动作、直接返回 0——程序从不主动最小化，这必是用户意图，必须完全尊重。
+        #   抢单不受影响：Playwright 在后台最小化窗口照常静默点击/刷新；用户还原后
+        #   下一拍 watchdog 立即恢复最大化（②c 已验证还原态恢复路径）。
+        try:
+            if any(u.IsIconic(h) for h in hwnds):
+                return 0
         except Exception:
             pass
 
@@ -3727,6 +3768,14 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
             if not restored:
                 for h in hwnds:
                     try:
+                        # ★ V-0.0.26 问题4残留真因：_cdp_maximize_all 对 minimized 窗口
+                        #   continue 后返回 False，被这里误判为"CDP失败"，于是 ShowWindow/
+                        #   SetWindowPos 兜底把用户主动最小化的窗口强行恢复显示（无法最小化）。
+                        #   必须在兜底前再判一次 IsIconic：用户最小化的窗口一律不动。
+                        if u.IsIconic(h):
+                            continue
+                        if u.IsZoomed(h):
+                            continue   # 已真最大化，零动作
                         if activate or acc.get("_browser", "chrome") == "firefox":
                             u.ShowWindow(h, 3)
                         else:
@@ -4855,6 +4904,16 @@ def run_account(key, cfg, stop_event, headless=False):
                 # frame 被重建/关闭时 click 抛异常，自动清缓存走下面的全量扫描。
                 _cached = _refresh_target_cache.get("target")
                 if _cached is not None:
+                    # V-0.0.26：缓存目标若已不在抢单页（人工导航到详情页/会话页），
+                    # 立刻清掉，绝不复用它点击——否则在详情页上点"刷新"触发跳转。
+                    try:
+                        _cu = (_cached.url or '') if hasattr(_cached, 'url') else ''
+                        if _cu and 'grabbing-orders' not in _cu:
+                            _refresh_target_cache["target"] = None
+                            _cached = None
+                    except Exception:
+                        pass
+                if _cached is not None:
                     try:
                         if _click_refresh_in(_cached):
                             _refresh_gate["at"] = time.time()
@@ -4885,6 +4944,14 @@ def run_account(key, cfg, stop_event, headless=False):
                 if page not in scope_pages:
                     scope_pages.append(page)
                 frames = [fr for pg in scope_pages for fr in pg.frames]
+
+                # ★ V-0.0.26 问题2残留真因：旧代码把【顶层 page】也塞进 ordered 点击候选。
+                # 当人工把某 tab 导航到咨询详情页、抢单 iframe 消失时，frames 里没有
+                # grabbing-orders frame，ordered 最后仍会加入顶层 page（此刻是详情页），
+                # _click_refresh_in(page) 就在详情页上点到"刷新"/问题卡片 → 跳详情页。
+                # 修复：点击候选【只】放真正含 grabbing-orders 的 iframe；顶层壳页不作为
+                # 点击目标（刷新按钮实测总在抢单 iframe 内）。若一个候选都没有，宁可本次
+                # 不点（返回 False 交给守护恢复抢单页），也绝不在详情页/壳页上乱点。
                 ordered = []
                 for fr in frames:
                     try:
@@ -4892,12 +4959,6 @@ def run_account(key, cfg, stop_event, headless=False):
                             ordered.append(fr)
                     except Exception:
                         pass
-                for pg in scope_pages:
-                    if pg not in ordered:
-                        ordered.append(pg)
-                for fr in frames:
-                    if fr not in ordered:
-                        ordered.append(fr)
                 tried = []
                 for t in ordered:
                     if _click_refresh_in(t):
@@ -5165,9 +5226,10 @@ def run_account(key, cfg, stop_event, headless=False):
 
             # 在顶层页面注入可视面板（可拖到屏幕最顶端，不受 iframe 边界限制）
             try:
-                # 每次启动清掉上次持久化的面板位置，恢复默认右侧吸顶（V-0.0.24 起）——
-                # 默认右侧顶部避开左侧主导航菜单；否则残留位置会浮在咨询消息页聊天/发送区上遮住功能。
-                page.evaluate("() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); localStorage.removeItem('__BJH_GRABBER_POS_V2__'); localStorage.removeItem('__BJH_GRABBER_POS_V3__'); } catch(e){} }")
+                # 每次启动清掉上次持久化的面板【位置】，恢复默认左侧吸顶（V-0.0.26 起）。
+                # 【折叠态 FOLD_V4 不清】：首次默认折叠，用户主动展开后记住其选择。
+                # 折叠态仅一条 34px 标题栏，不遮挡左侧菜单主体/咨询消息底部发送区。
+                page.evaluate("() => { try { ['__BJH_GRABBER_POS__','__BJH_GRABBER_POS_V2__','__BJH_GRABBER_POS_V3__','__BJH_GRABBER_POS_V4__'].forEach(k=>localStorage.removeItem(k)); } catch(e){} }")
                 # 写入账号类型到同源 localStorage：抢单页顶层、抢单 iframe、
                 # 抢到单后新开的会话页三者同源共享，语音播报的前缀（「教育账号」
                 # 「情感账号」）都能读到，跨标签页也不会丢。
@@ -5177,7 +5239,7 @@ def run_account(key, cfg, stop_event, headless=False):
                         "(t) => { try { localStorage.setItem('__BJH_ACCOUNT_TYPE__', t); } catch(e){} }",
                         _acc_type)
                 page.evaluate(TOP_PANEL_JS)
-                log(acc, f"✔ 顶层抢单面板已就绪（默认右侧吸顶，不遮挡左侧菜单，可拖动/折叠）"
+                log(acc, f"✔ 顶层抢单面板已就绪（默认左侧吸顶+折叠成标题栏，不遮挡菜单/发送区，可拖动/折叠）"
                          + (f" · 播报账号类型：{_acc_type}账号" if _acc_type else ""))
             except Exception as e:
                 log(acc, f"顶层面板注入失败：{str(e)[:80]}")
@@ -5440,27 +5502,46 @@ def run_account(key, cfg, stop_event, headless=False):
                 except Exception:
                     pass
 
-                # 每 4 秒检查顶层面板是否还在（页面导航会重建 DOM），丢失则重新注入
+                # 每 4 秒检查顶层面板是否还在（页面导航会重建 DOM），丢失则重新注入。
+                # ★ V-0.0.26 问题1真因：旧代码【只检查 page(单一抢单 tab)】。人工介入的
+                #   咨询消息/详情页是【另一个 tab】，它的面板是导航前注入的残留；页面导航
+                #   重建 DOM 后 __BJH_TOP_PANEL__ 标记与面板一起消失，但守护从不给它补注入，
+                #   于是那个 tab 上要么没面板、要么停留在初始 HTML 硬编码的"已停止"
+                #   （TOP_PANEL_JS 里 id=bjhGState 初始文本就是"已停止"）——用户看到
+                #   "抢单页正常、人工页已停止"的分裂。修复：遍历所有百度业务 tab，
+                #   缺面板的都补注入；面板状态由 TOP_PANEL_JS 立即按 localStorage
+                #   __BJH_ASSISTANT_ON__ 刷新为"运行中"，与抢单页一致。
                 if time.time() - last_panel_check >= 4:
                     last_panel_check = time.time()
-                    try:
-                        has_panel = page.evaluate(
-                            "!!document.getElementById('bjh-grabber-panel')")
-                        if not has_panel:
-                            # 面板重注入前先补写账号类型：页面导航会重建 DOM，
-                            # localStorage 可能还在但保险起见每次都写一次，
-                            # 保证语音播报前缀（教育账号/情感账号）始终正确。
-                            _acc_type3 = str(acc.get("accountType") or "").strip()
-                            if _acc_type3:
-                                try:
-                                    page.evaluate(
-                                        "(t) => { try { localStorage.setItem('__BJH_ACCOUNT_TYPE__', t); } catch(e){} }",
-                                        _acc_type3)
-                                except Exception:
-                                    pass
-                            page.evaluate(TOP_PANEL_JS)
-                    except Exception:
-                        pass
+                    _acc_type3 = str(acc.get("accountType") or "").strip()
+                    _panel_targets = []
+                    for _pg in ctx.pages:
+                        try:
+                            if _pg.is_closed() or is_blank_page(_pg):
+                                continue
+                            _u = pg_url(_pg)
+                            # 只给百度业务 tab（抢单页/咨询中台/咨询消息会话页）补面板，
+                            # 不碰无关页面。
+                            if not re.search(r'(zhidao|baijiahao)\.baidu\.com', _u, re.I):
+                                continue
+                            _panel_targets.append(_pg)
+                        except Exception:
+                            pass
+                    for _pg in _panel_targets:
+                        try:
+                            has_panel = _pg.evaluate(
+                                "!!document.getElementById('bjh-grabber-panel')")
+                            if not has_panel:
+                                if _acc_type3:
+                                    try:
+                                        _pg.evaluate(
+                                            "(t) => { try { localStorage.setItem('__BJH_ACCOUNT_TYPE__', t); } catch(e){} }",
+                                            _acc_type3)
+                                    except Exception:
+                                        pass
+                                _pg.evaluate(TOP_PANEL_JS)
+                        except Exception:
+                            pass
 
                 # V-0.0.57 性能：答题监听只注入【会话页】（聊天发生的唯一场所），
                 # 不再对抢单页/中台页及其所有 frame 反复 evaluate。
@@ -5778,11 +5859,10 @@ def run_account(key, cfg, stop_event, headless=False):
                                         # 进入抢单页：Firefox 走 PC 三步流程，Chrome 直达
                                         _gp, _gf = enter_grab_view(ctx, newpage, acc, grab_url, timeout=25)
                                         if _gf is not None:
-                                            # 面板恢复默认右侧吸顶，不遮挡左侧菜单与会话页功能
+                                            # 面板恢复默认左侧吸顶（折叠态不清，尊重用户选择），不遮挡菜单与会话页功能
                                             try:
                                                 _gp.evaluate(
-                                                    "() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); "
-                                                    "localStorage.removeItem('__BJH_GRABBER_POS_V2__'); localStorage.removeItem('__BJH_GRABBER_POS_V3__'); } catch(e){} }")
+                                                    "() => { try { ['__BJH_GRABBER_POS__','__BJH_GRABBER_POS_V2__','__BJH_GRABBER_POS_V3__','__BJH_GRABBER_POS_V4__'].forEach(k=>localStorage.removeItem(k)); } catch(e){} }")
                                                 # 账号类型同样写入新标签页，保证恢复后的播报前缀不丢
                                                 _acc_type2 = str(acc.get("accountType") or "").strip()
                                                 if _acc_type2:
