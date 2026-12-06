@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.19"
+VERSION = "0.0.20"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3542,6 +3542,63 @@ def maximize_and_fullscreen(ctx, acc):
         log(acc, f"最大化设置（可忽略）：{str(e)[:80]}")
 
 
+def _cdp_maximize_all(ctx, acc, u, hwnds):
+    """V-0.0.20：把所有 Chrome 窗口真正设为 maximized（不抢焦点），
+    覆盖 normal(还原) / minimized(最小化) / fullscreen 三种导致"缩小"的状态。
+
+    ★ 决定性取证（verify_minimized.py）：窗口被最小化后，直接
+      CDP setWindowBounds({windowState:'maximized'}) 会报错
+      「To maximize a minimized or fullscreen window, first restore it」，
+      必须先设 normal 再设 maximized 才能恢复。V-0.0.19 只判 IsZoomed，
+      最小化窗口也会被判为"未最大化"→直接 maximized→报错被吞→永远救不回，
+      这正是用户第 4 次反馈"缩小最小化且不能立马恢复"的真因。
+
+    CDP 的 windowState 可能滞后于 Win32 实际状态，所以：
+      · 用 Win32 IsIconic/IsZoomed 判真实状态决定是否需要处理；
+      · 处理时读 CDP windowState，若为 minimized/fullscreen 先 normal 再 maximized；
+      · 逐窗口独立处理，一个失败不影响其它；
+    返回是否至少成功处理了一个窗口。
+    """
+    done = False
+    if acc.get("_browser", "chrome") == "firefox":
+        return False
+    # Win32 真实判据：最小化 或 未最大化，都需要处理
+    need = any((u.IsIconic(h) or not u.IsZoomed(h)) for h in hwnds)
+    if not need:
+        return False
+    seen = set()
+    try:
+        for pg in ctx.pages:
+            try:
+                if pg.is_closed():
+                    continue
+                ses = ctx.new_cdp_session(pg)
+                info = ses.send("Browser.getWindowForTarget")
+                wid = info.get("windowId") if isinstance(info, dict) else None
+                if not wid or wid in seen:
+                    continue
+                seen.add(wid)
+                bounds = ses.send("Browser.getWindowBounds", {"windowId": wid})
+                cur = (bounds.get("bounds") or {}).get("windowState")
+                if cur == "maximized":
+                    # CDP 说已最大化，但 Win32 判据说需要 → 状态不同步，
+                    # 强制先 normal 再 maximized 重设一次（幂等重设无副作用）
+                    ses.send("Browser.setWindowBounds", {
+                        "windowId": wid, "bounds": {"windowState": "normal"}})
+                elif cur in ("minimized", "fullscreen"):
+                    # ★ 关键：最小化/全屏必须先 normal 还原，不能直接 maximized
+                    ses.send("Browser.setWindowBounds", {
+                        "windowId": wid, "bounds": {"windowState": "normal"}})
+                ses.send("Browser.setWindowBounds", {
+                    "windowId": wid, "bounds": {"windowState": "maximized"}})
+                done = True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return done
+
+
 def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=True):
     """V-0.0.13 幂等守护：保证【所有浏览器窗口 + 所有 tab】始终全屏铺满工作区。
 
@@ -3589,38 +3646,12 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
 
         changed = 0
 
-        # V-0.0.19 关键修复：CDP 最大化所有窗口（Chrome）——真正设置 maximized 状态，
-        # 且不抢焦点（ unlike Win32 ShowWindow 会置前窗口）。守护期也用这条路。
-        # 真因（真实窗口取证）：人工新开/切换 tab 后 Win32 IsZoomed=False（窗口被还原成
-        # 1382x786 还原态），但 CDP getWindowBounds 的 windowState 仍滞后报 "maximized"，
-        # V-0.0.18 据此判断"已最大化"就不重设 → 窗口永远停在还原态（用户看到"缩小"）。
-        # 现在改以【Win32 IsZoomed】为真实判据：只要有一个窗口被还原，就对全部窗口
-        # 无条件 CDP setWindowBounds(maximized)（幂等，已最大化时重设无副作用/不抖动）。
-        cdp_max_done = False
-        try:
-            if acc.get("_browser", "chrome") != "firefox":
-                real_unmaxed = any((not u.IsZoomed(h)) for h in hwnds)
-                if real_unmaxed:
-                    seen = set()
-                    for pg in ctx.pages:
-                        try:
-                            if pg.is_closed():
-                                continue
-                            ses = ctx.new_cdp_session(pg)
-                            info = ses.send("Browser.getWindowForTarget")
-                            wid = info.get("windowId") if isinstance(info, dict) else None
-                            if not wid or wid in seen:
-                                continue
-                            seen.add(wid)
-                            ses.send("Browser.setWindowBounds", {
-                                "windowId": wid, "bounds": {"windowState": "maximized"}})
-                            cdp_max_done = True
-                        except Exception:
-                            continue
-                    if cdp_max_done:
-                        changed += 1
-        except Exception:
-            pass
+        # V-0.0.20：CDP 最大化所有窗口（Chrome），统一走 _cdp_maximize_all——
+        # 覆盖还原态 / 最小化 / 全屏三种"缩小"状态（最小化必须先 normal 再 maximized，
+        # V-0.0.19 直接 maximized 会被 CDP 拒绝且被吞异常，救不回最小化窗口）。
+        cdp_max_done = _cdp_maximize_all(ctx, acc, u, hwnds)
+        if cdp_max_done:
+            changed += 1
 
         # ② 窗口几何（幂等关键）：
         #   真正最大化的窗口，GetWindowRect 会含 ±8px 阴影边框（如 -8,-8,1374,728），
@@ -3682,25 +3713,10 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
         if viewport_touched and hwnds:
             restored = False
             if acc.get("_browser", "chrome") != "firefox":
-                try:
-                    seen = set()
-                    for pg in ctx.pages:
-                        try:
-                            if pg.is_closed():
-                                continue
-                            ses = ctx.new_cdp_session(pg)
-                            info = ses.send("Browser.getWindowForTarget")
-                            wid = info.get("windowId") if isinstance(info, dict) else None
-                            if not wid or wid in seen:
-                                continue
-                            seen.add(wid)
-                            ses.send("Browser.setWindowBounds", {
-                                "windowId": wid, "bounds": {"windowState": "maximized"}})
-                            restored = True
-                        except Exception:
-                            continue
-                except Exception:
-                    pass
+                # V-0.0.20：统一走 _cdp_maximize_all（含 minimized 先 normal 的逻辑）。
+                # 注意：set_viewport_size 后窗口是被还原态(normal)，IsZoomed=False，
+                # 这里必然触发，重设 maximized 幂等无副作用。
+                restored = _cdp_maximize_all(ctx, acc, u, hwnds)
             if not restored:
                 for h in hwnds:
                     try:
@@ -5220,7 +5236,9 @@ def run_account(key, cfg, stop_event, headless=False):
                 # 覆盖：新弹出的会话页、抢单恢复的新 tab、点击菜单后布局变化、
                 # 以及启动时校准偏早（about:blank）导致未真正铺满的情形。
                 # 幂等：几何已正确时零动作，不抢焦点、不打扰人工回复。
-                if time.time() - last_fs_check >= 3:
+                # V-0.0.20：节流 3s→1s——用户要求新 tab"立马"全屏；最小化/还原后
+                # 最多 1 秒即可恢复。watchdog 已幂等（已最大化零动作），每秒开销极小。
+                if time.time() - last_fs_check >= 1:
                     last_fs_check = time.time()
                     # V-0.0.15：守护期绝不激活窗口（activate=False），
                     # 否则会把抢单 tab 置前、抢走人工咨询消息 tab 的焦点
@@ -5707,6 +5725,15 @@ def run_account(key, cfg, stop_event, headless=False):
                                     else:
                                         try:
                                             newpage.set_viewport_size({"width": vpv[0], "height": vpv[1]})
+                                        except Exception:
+                                            pass
+                                        # V-0.0.20：新 tab 一创建就【立马】全屏最大化，不等 3s
+                                        # 守护周期（用户明确要求"无论首次/后续都立马最大化"）。
+                                        # set_viewport_size 刚取消最大化 → 这里立即恢复。
+                                        # activate=False 不抢焦点（人工会话 tab 保持前台）。
+                                        try:
+                                            enforce_fullscreen_watchdog(
+                                                ctx, acc, force=True, quiet=True, activate=False)
                                         except Exception:
                                             pass
                                         # 进入抢单页：Firefox 走 PC 三步流程，Chrome 直达
