@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.28"
+VERSION = "0.0.29"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -587,6 +587,7 @@ JS_CORE = r"""
     // V-0.0.9 自适应降速：异常等级 0~3 + 平滑恢复计数 + 信号冷却表
     degradeLevel: 0,         // 当前降速等级 0=正常 1=轻度 2=中度 3=重度
     cleanStreak: 0,          // 连续"干净刷新"次数（达到 recoverAfterN 降一级）
+    noBtnStreak: 0,          // V-0.0.29：连续"找不到刷新按钮"次数（过渡态首次不降速）
     lastSignalAt: {},        // {信号类型: 时间戳}，同类信号冷却用
     lastDegradeLog: 0,       // 等级变化日志节流
     // attempts=点击过多少次抢单按钮；grabs=经会话页确认后真正抢到的单数
@@ -862,13 +863,15 @@ JS_CORE = r"""
               scheduleScanAfterRefresh();
               // V-0.0.9：真实刷新成功 = 一次"干净刷新"，累积到阈值自动降速等级 -1
               noteCleanRefresh();
+              // V-0.0.29：刷新成功 → 清零"找不到按钮"连击计数（过渡态判定）
+              state.noBtnStreak = 0;
             }
             if (!ok && (!state.lastTopRefreshWarn || Date.now() - state.lastTopRefreshWarn > 30000)) {
               state.lastTopRefreshWarn = Date.now();
               log('未找到「刷新」按钮，请检查页面', 'warn');
             }
-            // V-0.0.9：刷新按钮找不到 = 页面结构异常/被风控简化 → 中度降速
-            if (ok === false) signalAnomaly('no-refresh-btn', 2);
+            // V-0.0.29：过渡态宽限——连续 2 次找不到才降速，刚成功刷新的 3 秒内不降速
+            if (ok === false) noteNoRefreshBtn();
           }).catch(() => {});
         }
         return;
@@ -879,11 +882,12 @@ JS_CORE = r"""
     if (btn) {
       clickEl(btn);
       noteCleanRefresh();   // V-0.0.9：降级路径点击成功也算一次干净刷新
+      state.noBtnStreak = 0;  // V-0.0.29：成功即清零找不到按钮计数
     } else if (!bindingTried && (!state.lastTopRefreshWarn || Date.now() - state.lastTopRefreshWarn > 30000)) {
       state.lastTopRefreshWarn = Date.now();
       log('未找到「刷新」按钮，请检查关键词配置', 'warn');
     }
-    if (!btn) signalAnomaly('no-refresh-btn', 2);   // V-0.0.9
+    if (!btn) noteNoRefreshBtn();   // V-0.0.29：过渡态宽限，连续2次才降速
   }
 
   function tryGrab(manual) {
@@ -1013,6 +1017,20 @@ JS_CORE = r"""
           + `（刷新间隔额外 +${Math.round(extra / 1000)} 秒，异常消失后会逐步恢复）`, 'warn');
       renderStats();
     }
+  }
+  // V-0.0.29：真实取证发现——新抢单 tab 刚打开的 1~3 秒过渡期，刷新按钮还没渲染，
+  // __bjhTopRefresh 返回 false 会被当成"页面结构异常/风控"立即降速 L2（+9秒），
+  // 白白拖慢抢单。这是页面加载过渡态，不是真异常。修复：连续 2 次都找不到才降速；
+  // 距上次成功刷新 <3 秒内的首次找不到（刚恢复/刚导航）直接跳过；任一次成功即清零。
+  function noteNoRefreshBtn() {
+    const now = Date.now();
+    // 刚成功刷新过（<3s）→ 认定为页面过渡态，只清计数不降速
+    if (state.lastRefreshAt && now - state.lastRefreshAt < 3000) {
+      state.noBtnStreak = 0;
+      return;
+    }
+    state.noBtnStreak = (state.noBtnStreak || 0) + 1;
+    if (state.noBtnStreak >= 2) signalAnomaly('no-refresh-btn', 2);
   }
   // Python 侧上报信号：kind=具体信号名，level=等级（1轻度/2中度/3重度）。
   // 强风控词(soft-risk)用 3；验证码(captcha-py)用 1。不传 level 时默认按重度。
