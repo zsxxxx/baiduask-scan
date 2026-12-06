@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.29"
+VERSION = "0.0.30"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1282,6 +1282,7 @@ JS_CORE = r"""
   #bjhGStart{background:#2f9e5e;color:#fff;}
   #bjhGPause{background:#c9912f;color:#fff;}
   #bjhGEnd{background:#5a6472;color:#fff;}
+  #bjhGQuit{background:#b23b3b;color:#fff;}
   .bjh-g-log{height:96px;overflow:auto;background:#171a21;border:1px solid #303541;border-radius:6px;
     padding:5px 7px;font-size:10px;line-height:1.6;color:#98a1b0;}
   .bjh-g-log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -1748,6 +1749,21 @@ TOP_PANEL_JS = r"""
   const POS_KEY = '__BJH_GRABBER_POS_V4__';
   const FOLD_KEY = '__BJH_GRABBER_FOLD_V4__';
 
+  /* V-0.0.30：记录人工最后交互的标签页（真实 pointerdown/keydown 事件）。
+     不用 document.hasFocus()/visibilityState——多 tab 下二者恒为 True/visible，判据失效。
+     服务开新抢单 tab 会被浏览器自动激活；开完后读取本标记把人工最后看的 tab 归位，
+     实现"人工介入停留在哪就默认在哪个页面"。只在开新 tab 时归位一次，日常刷新绝不调用。 */
+  try {
+    const markHuman = () => {
+      try {
+        localStorage.setItem('__BJH_HUMAN_LAST_TAB__',
+          JSON.stringify({ url: location.href, ts: Date.now() }));
+      } catch (e) {}
+    };
+    document.addEventListener('pointerdown', markHuman, true);
+    document.addEventListener('keydown', markHuman, true);
+  } catch (e) {}
+
   const CSS = `
   #bjh-grabber-panel{position:fixed;width:268px;z-index:2147483646;
     font:12px/1.5 -apple-system,"Microsoft YaHei",sans-serif;color:#e8e8e8;
@@ -1787,6 +1803,7 @@ TOP_PANEL_JS = r"""
   #bjhGStart{background:#2f9e5e;color:#fff;}
   #bjhGPause{background:#c9912f;color:#fff;}
   #bjhGEnd{background:#5a6472;color:#fff;}
+  #bjhGQuit{background:#b23b3b;color:#fff;}
   .bjh-g-log{height:96px;overflow:auto;background:#171a21;border:1px solid #303541;border-radius:6px;
     padding:5px 7px;font-size:10px;line-height:1.6;color:#98a1b0;}
   .bjh-g-log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -1832,6 +1849,9 @@ TOP_PANEL_JS = r"""
       <div class="bjh-g-btns">
         <button id="bjhGRefresh">立即刷新</button>
         <button id="bjhGGrab">立即抢单</button>
+      </div>
+      <div class="bjh-g-btns">
+        <button id="bjhGQuit">退出本账号</button>
       </div>
       <div class="bjh-g-log" id="bjhGLog"></div>
       <div class="bjh-g-foot">Alt+S 启停 · Alt+R 刷新 · Alt+G 抢单</div>
@@ -2404,6 +2424,14 @@ TOP_PANEL_JS = r"""
     $('bjhGEnabled').checked = false;
     syncCfg();          // setCfg(enabled=false) 会触发 stop
     send('stop');       // 兜底：确保停止
+  });
+  // V-0.0.30：退出本账号服务——只终止当前账号线程，另一账号不受影响。
+  // 空值保护：旧版本面板 DOM 残留时按钮可能不存在，绝不能让整个脚本中断。
+  const _quitBtn = $('bjhGQuit');
+  if (_quitBtn) _quitBtn.addEventListener('click', () => {
+    if (!window.confirm('确定退出该账号的抢单服务吗？\n本账号将停止，另一账号不受影响。')) return;
+    try { annStop('本账号服务正在退出…'); } catch (e) {}
+    try { if (window.__bjhQuit) window.__bjhQuit(); } catch (e) {}
   });
 
   // 热键（顶层页面焦点时）
@@ -4874,11 +4902,15 @@ def run_account(key, cfg, stop_event, headless=False):
             #    判断"人工 tab"完全失效——_capture_human_tab 捕获的常常就是抢单页自己。
             # ③ 被捕获的假"人工 tab"再经 _give_focus_back() 的 bring_to_front() 切回去，
             #    正是用户反复反馈"从抢单页来回跳转到咨询详情页"的真正元凶。
-            # ── 新策略（同时满足用户三条规则，且无需任何主动切 tab）──
-            #   · "默认停留抢单页"：服务新开/恢复抢单 tab 后不再切回人工页，新 tab 自然前台；
+            # ── V-0.0.28 新策略 ──
             #   · "人工点详情停留详情"：人工点击由浏览器天然置前，服务日常刷新不切前台；
-            #   · "不来回跳转"：服务全程零 bring_to_front，杜绝一切程序发起的 tab 跳转。
-            # 保留两个函数的空实现，兼容既有调用点，避免大范围改动引入回归。
+            #   · "不来回跳转"：服务日常刷新全程零 bring_to_front，杜绝程序发起的 tab 跳转。
+            # ── V-0.0.30 规则变更（用户明确取消"默认停留抢单页"）──
+            #   · 旧：新开/恢复抢单 tab 后新 tab 自然前台（=默认停留抢单页）——已废弃；
+            #   · 新：人工介入停留在哪就默认在哪。开新 tab 这一个低频瞬间，用前端真实交互
+            #     标记 __BJH_HUMAN_LAST_TAB__ 把人工最后看的 tab 归位（_restore_human_tab）；
+            #     日常刷新仍零主动切 tab，绝不回到 V-0.0.15 每次刷新都抢焦点的老路。
+            # 保留 _give_focus_back 空实现，兼容刷新路径的既有调用点，避免大范围改动引入回归。
             _focus_guard = {"human": None}
 
             def _capture_human_tab():
@@ -4888,6 +4920,50 @@ def run_account(key, cfg, stop_event, headless=False):
             def _give_focus_back():
                 """V-0.0.28 起为 no-op：服务绝不主动 bring_to_front 切前台 tab。"""
                 return
+
+            def _restore_human_tab():
+                """V-0.0.30：开新抢单 tab 后，把【人工最后交互的 tab】归位前台。
+                ── 与 V-0.0.15 的本质区别 ──
+                V-0.0.15 用不可靠的 hasFocus 猜测 + 【日常刷新每次】bring_to_front，
+                导致来回跳转（已证伪）。本函数：
+                  ① 信号源换成前端 pointerdown/keydown 真实交互（__BJH_HUMAN_LAST_TAB__）；
+                  ② 只在【开新抢单 tab】这一个低频瞬间调用一次，日常刷新绝不调用；
+                  ③ 只归位非抢单页（grabbing-orders 除外），且标记 5 分钟内才生效。
+                满足用户最新规则：取消"默认停留抢单页"，人工停留在哪就默认在哪。"""
+                try:
+                    _mark = None
+                    for _pg in ctx.pages:
+                        if _pg.is_closed():
+                            continue
+                        try:
+                            _raw = _pg.evaluate(
+                                "() => localStorage.getItem('__BJH_HUMAN_LAST_TAB__')")
+                            if _raw:
+                                _mark = json.loads(_raw)
+                                break
+                        except Exception:
+                            continue
+                    if not _mark:
+                        return False
+                    _ts = float(_mark.get("ts", 0) or 0)
+                    if _ts <= 0 or (time.time() * 1000 - _ts) > 300000:
+                        return False
+                    _url = str(_mark.get("url") or "").strip()
+                    if not _url:
+                        return False
+                    for _pg in ctx.pages:
+                        if _pg.is_closed():
+                            continue
+                        _pu = pg_url(_pg)
+                        if not _pu or 'grabbing-orders' in _pu:
+                            continue
+                        if _pu == _url or _url in _pu or _pu in _url:
+                            _pg.bring_to_front()
+                            log(acc, f"↩ 已归位人工最后查看的页面（{_pu[:60]}），不在 tab 间来回跳转")
+                            return True
+                except Exception:
+                    pass
+                return False
 
             def _top_refresh(manual=False, min_ms=None):
                 # V-0.0.15：每次刷新前先记住人工 tab，点击成功后把焦点还回去
@@ -5051,6 +5127,16 @@ def run_account(key, cfg, stop_event, headless=False):
                                      lambda source, manual=False, min_ms=None:
                                      _top_refresh(manual, min_ms))
                     c.expose_binding("__bjhChatSend", lambda source: _chat_send())
+                    # V-0.0.30：面板"退出本账号"按钮——只设置本账号的 stop_event，
+                    # 另一个账号有自己独立的事件，绝不被误伤。
+                    def _quit_account():
+                        try:
+                            log(acc, "🛑 面板点击【退出本账号】：正在停止本账号抢单服务"
+                                     "（另一账号不受影响）")
+                            stop_event.set()
+                        except Exception:
+                            pass
+                    c.expose_binding("__bjhQuit", lambda source: _quit_account())
                     # 面板日志实时同步到后台：每条面板日志（含刷新/发现/抢单）连同
                     # JS 端生成的时刻一起打到后台控制台，带 [面板] 前缀便于区分。
                     def _panel_log(time_s, msg, typ):
@@ -5907,11 +5993,12 @@ def run_account(key, cfg, stop_event, headless=False):
                                                 except Exception:
                                                     pass
                                             # V-0.0.13：新 tab 强制全屏铺满（新建窗口默认非最大化）
-                                            # V-0.0.15：activate=False——恢复抢单不激活窗口，
-                                            # 人工咨询消息 tab 的焦点保持不变
+                                            # V-0.0.30：activate=False——恢复抢单不主动激活窗口
                                             enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True, activate=False)
-                                            # V-0.0.15：新 tab 被自动激活 → 把焦点还给人工咨询消息页
-                                            _give_focus_back()
+                                            # V-0.0.30：取消"默认停留抢单页"。开新 tab 会被浏览器
+                                            # 自动激活 → 用【人工真实交互标记】归位原来停留的页面，
+                                            # 人工在哪个页面就停留在哪个页面，不在 tab 间来回跳转。
+                                            _restore_human_tab()
                                             log(acc, f"✔ 新抢单标签页已就绪（{pg_url(_gp)[:70]}），"
                                                      "继续一轮一轮刷新抢题；人工咨询消息页保持独立，"
                                                      "可正常回复不受影响")
@@ -6044,7 +6131,9 @@ def main():
 
     keys = choose_accounts(ns)
     cfg = build_cfg(ns)
-    stop_event = threading.Event()
+    # V-0.0.30：每个账号独立的停止事件。面板"退出本账号"只 set 自己那一个，
+    # 不再误伤另一个账号；Ctrl+C 仍统一 set 全部。
+    stop_events = {k: threading.Event() for k in keys}
 
     print(f"\n[{ts()}] 当前版本：V-{VERSION}")
     print(f"[{ts()}] Python 环境：{sys.executable}")
@@ -6073,7 +6162,7 @@ def main():
     threads = []
     for k in keys:
         t = threading.Thread(target=run_account,
-                             args=(k, cfg, stop_event, ns.headless),
+                             args=(k, cfg, stop_events[k], ns.headless),
                              name=f"grabber-{k}", daemon=True)
         t.start()
         threads.append(t)
@@ -6081,11 +6170,13 @@ def main():
     try:
         while any(t.is_alive() for t in threads):
             time.sleep(1)
-        # 所有账号线程都自然结束了（例如浏览器被关闭、登录超时）
+        # 所有账号线程都自然结束了（例如浏览器被关闭、登录超时、
+        # 或某个账号在面板点了"退出本账号"后该线程干净退出）
         print(f"\n[{ts()}] 所有账号线程已结束，程序即将退出。若非你主动停止，请查看上方账号日志了解原因。")
     except KeyboardInterrupt:
         print(f"\n[{ts()}] 收到停止信号，正在关闭所有账号…")
-        stop_event.set()
+        for ev in stop_events.values():
+            ev.set()
         for t in threads:
             t.join(timeout=8)
         print(f"[{ts()}] 全部账号已停止。")
