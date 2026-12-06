@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.26"
+VERSION = "0.0.27"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -3211,6 +3211,12 @@ def launch_context(pw, acc, headless=False):
         # 语音播报：绕过自动播放策略，否则没有"用户手势"时 speechSynthesis 可能不出声
         "--autoplay-policy=no-user-gesture-required",
     ]
+    # 取证开关（默认关，仅排障用）：BJH_DEBUG_PORT=9223 时给 Chrome 加调试端口，
+    # 便于用 CDP 连真实百度页面取证 tab/窗口/面板状态。正常运行不设此变量即可。
+    _dbg_port = os.environ.get("BJH_DEBUG_PORT", "").strip()
+    if _dbg_port.isdigit():
+        kwargs["args"].append(f"--remote-debugging-port={_dbg_port}")
+        log(acc, f"⚙ 取证模式：Chrome 调试端口 {_dbg_port} 已开启")
     if chrome and os.path.exists(chrome):
         kwargs["executable_path"] = chrome
         log(acc, f"Chrome 程序：{chrome}")
@@ -4945,18 +4951,23 @@ def run_account(key, cfg, stop_event, headless=False):
                     scope_pages.append(page)
                 frames = [fr for pg in scope_pages for fr in pg.frames]
 
-                # ★ V-0.0.26 问题2残留真因：旧代码把【顶层 page】也塞进 ordered 点击候选。
-                # 当人工把某 tab 导航到咨询详情页、抢单 iframe 消失时，frames 里没有
-                # grabbing-orders frame，ordered 最后仍会加入顶层 page（此刻是详情页），
-                # _click_refresh_in(page) 就在详情页上点到"刷新"/问题卡片 → 跳详情页。
-                # 修复：点击候选【只】放真正含 grabbing-orders 的 iframe；顶层壳页不作为
-                # 点击目标（刷新按钮实测总在抢单 iframe 内）。若一个候选都没有，宁可本次
-                # 不点（返回 False 交给守护恢复抢单页），也绝不在详情页/壳页上乱点。
+                # ★ V-0.0.27 真实浏览器取证修正 V-0.0.26 的【过度收窄回归】：
+                #   真实百度抢单页刷新按钮在【顶层 page】而非 iframe！真实测量 child_frame
+                #   只有 about:blank，页面 URL 就是 grabbing-orders。V-0.0.26 把候选限定为
+                #   "含 grabbing-orders 的 frame"→ 一个都找不到 → 抢单彻底失效（真实日志
+                #   "未找到刷新按钮, 已扫描: 空" + 降速L2）。
+                #   正确修复：候选 = 【URL 明确是 grabbing-orders 的 page 或 frame】。
+                #   · 顶层抢单页(page.url 含 grabbing-orders) → 纳入（真实百度结构）；
+                #   · 抢单 iframe(frame.url 含 grabbing-orders) → 纳入（另一种结构）；
+                #   · 人工咨询详情页(consult-management/webim/chat/message，URL 不含
+                #     grabbing-orders) → 绝不纳入，杜绝在详情页乱点跳页。
+                #   这样既恢复抢单，又不会点人工页。
                 ordered = []
-                for fr in frames:
+                for t in ([pg for pg in scope_pages] + frames):
                     try:
-                        if 'grabbing-orders' in (fr.url or ''):
-                            ordered.append(fr)
+                        if 'grabbing-orders' in ((t.url or '') if hasattr(t, 'url') else ''):
+                            if t not in ordered:
+                                ordered.append(t)
                     except Exception:
                         pass
                 tried = []
@@ -5226,10 +5237,12 @@ def run_account(key, cfg, stop_event, headless=False):
 
             # 在顶层页面注入可视面板（可拖到屏幕最顶端，不受 iframe 边界限制）
             try:
-                # 每次启动清掉上次持久化的面板【位置】，恢复默认左侧吸顶（V-0.0.26 起）。
-                # 【折叠态 FOLD_V4 不清】：首次默认折叠，用户主动展开后记住其选择。
-                # 折叠态仅一条 34px 标题栏，不遮挡左侧菜单主体/咨询消息底部发送区。
-                page.evaluate("() => { try { ['__BJH_GRABBER_POS__','__BJH_GRABBER_POS_V2__','__BJH_GRABBER_POS_V3__','__BJH_GRABBER_POS_V4__'].forEach(k=>localStorage.removeItem(k)); } catch(e){} }")
+                # 每次启动清掉面板【位置 + 折叠态】，恢复默认左侧吸顶+折叠（V-0.0.27）。
+                # ★ 真实取证：若保留上次展开态(FOLD_V4='0')，重启后面板展开高几百 px，
+                #   从 y=4 覆盖到 y=300+ 正好压住左侧菜单（菜单从 y=265 起）→ 用户
+                #   "左侧栏菜单被遮挡"。用户明确要求默认折叠，故每次启动强制折叠。
+                #   折叠态仅 41px 标题栏(y=4~45)，与菜单(y=265 起)完全不重叠。
+                page.evaluate("() => { try { ['__BJH_GRABBER_POS__','__BJH_GRABBER_POS_V2__','__BJH_GRABBER_POS_V3__','__BJH_GRABBER_POS_V4__','__BJH_GRABBER_FOLD__','__BJH_GRABBER_FOLD_V4__'].forEach(k=>localStorage.removeItem(k)); } catch(e){} }")
                 # 写入账号类型到同源 localStorage：抢单页顶层、抢单 iframe、
                 # 抢到单后新开的会话页三者同源共享，语音播报的前缀（「教育账号」
                 # 「情感账号」）都能读到，跨标签页也不会丢。
@@ -5435,13 +5448,16 @@ def run_account(key, cfg, stop_event, headless=False):
                         sig = pg_url(pg) + '|' + str(getattr(pg, "guid", id(pg)))
                         if sig in known_sessions:
                             continue
-                        # V-0.0.13：人工点开/百度新开会话页 → 立即强制全屏铺满，
-                        # 保证咨询消息页完整展示、发送按钮可见（不等下个 3 秒周期）。
-                        # 无条件调用：守护函数幂等，已铺满时零动作；不依赖 availWidth
-                        # （DPI 虚拟化下它也报 1280，条件判断会漏触发）。
-                        # V-0.0.15：activate=False——会话页是人工正在看的页，
-                        # 校准全屏时绝不激活/置前窗口，避免把焦点抢到抢单 tab。
-                        enforce_fullscreen_watchdog(ctx, acc, force=True, quiet=True, activate=False)
+                        # ★ V-0.0.27 真实取证决定性修复（问题2/3共同根因）：
+                        #   真实百度页面测量：咨询消息页输入框在 y=780、视口仅 652，
+                        #   必须滚动 333px 才可见。原代码每次人工点开会话页都
+                        #   enforce_fullscreen_watchdog(force=True)——force 会无条件
+                        #   set_viewport_size → 页面重排 → 用户刚滚到位的聊天内容/输入框
+                        #   被弹回视口外，正是"下部被遮挡 + 服务自动操作来回跳转"的真凶。
+                        #   修复：会话页打开时【绝不 force】，改用普通幂等守护（几何已正确
+                        #   就零动作、不 set_viewport_size），绝不打乱人工正在看的滚动位置。
+                        #   activate=False 保持不抢焦点。
+                        enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=True, activate=False)
                         confirmed = None
                         for _retry in range(4):
                             try:
@@ -5859,10 +5875,10 @@ def run_account(key, cfg, stop_event, headless=False):
                                         # 进入抢单页：Firefox 走 PC 三步流程，Chrome 直达
                                         _gp, _gf = enter_grab_view(ctx, newpage, acc, grab_url, timeout=25)
                                         if _gf is not None:
-                                            # 面板恢复默认左侧吸顶（折叠态不清，尊重用户选择），不遮挡菜单与会话页功能
+                                            # 面板恢复默认左侧吸顶+折叠（清 FOLD，强制折叠不压左侧菜单）
                                             try:
                                                 _gp.evaluate(
-                                                    "() => { try { ['__BJH_GRABBER_POS__','__BJH_GRABBER_POS_V2__','__BJH_GRABBER_POS_V3__','__BJH_GRABBER_POS_V4__'].forEach(k=>localStorage.removeItem(k)); } catch(e){} }")
+                                                    "() => { try { ['__BJH_GRABBER_POS__','__BJH_GRABBER_POS_V2__','__BJH_GRABBER_POS_V3__','__BJH_GRABBER_POS_V4__','__BJH_GRABBER_FOLD__','__BJH_GRABBER_FOLD_V4__'].forEach(k=>localStorage.removeItem(k)); } catch(e){} }")
                                                 # 账号类型同样写入新标签页，保证恢复后的播报前缀不丢
                                                 _acc_type2 = str(acc.get("accountType") or "").strip()
                                                 if _acc_type2:
