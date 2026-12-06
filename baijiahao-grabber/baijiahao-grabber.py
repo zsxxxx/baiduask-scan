@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.22"
+VERSION = "0.0.23"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -4703,6 +4703,10 @@ def run_account(key, cfg, stop_event, headless=False):
               return out.slice(0,8);
             }"""
 
+            # V-0.0.23：提前声明抢单专属 tab 引用，供 _top_refresh 闭包安全读取
+            # （原在 find_grab_frame 段才定义，早期 binding 回调可能先触发）。
+            grab_page_ref = None
+
             def _click_refresh_in(target):
                 """在给定 page/frame 内定位并用真实鼠标点击刷新按钮。
                 优先用 Playwright 原生精确定位（get_by_role/get_by_text exact），
@@ -4735,21 +4739,28 @@ def run_account(key, cfg, stop_event, headless=False):
                             return True
                 except Exception:
                     pass
-                # 方式3：坐标点击兜底——从诊断结果里挑最像按钮的"刷新"元素，用真实鼠标点中心。
-                # 兼容按钮文字带图标符号（如"⟳ 刷新"）导致 exact 文本匹配失败的情况。
+                # 方式3：V-0.0.23 安全重写——【彻底移除裸坐标点击】。
+                # 旧代码从 DIAG_REFRESH_JS 拿 getBoundingClientRect() 坐标（相对 iframe），
+                # 却用 page.mouse.click(x,y)（顶层 page 坐标系）点击。iframe 一旦有偏移
+                # （不在 0,0），坐标就错位 → 点到问题卡片/链接 → 从抢单页跳到咨询详情页。
+                # 这正是用户第2类问题"点开刷新tab却跳到咨询详情页"的真凶。
+                # 现在改用 locator + Playwright 原生 click（内部自动做 frame 坐标转换），
+                # 用 XPath contains 兼容带图标按钮（如"⟳ 刷新"），绝不裸坐标点击。
                 try:
-                    items = target.evaluate(DIAG_REFRESH_JS) or []
-                    for it in items:
-                        txt = it.get("txt", "")
-                        # 只要短文本且确实含"刷新"（排除"请再次刷新试试"这类长文案）
-                        if "刷新" not in txt or len(txt) > 8:
-                            continue
-                        if it.get("w", 0) < 20 or it.get("h", 0) < 10:
-                            continue
-                        x = it["left"] + it["w"] / 2
-                        y = it["top"] + it["h"] / 2
+                    xpath = ("//button[contains(normalize-space(.),'刷新') or contains(@aria-label,'刷新')]"
+                             " | //a[contains(normalize-space(.),'刷新')]"
+                             " | //*[@role='button' and contains(normalize-space(.),'刷新')]")
+                    loc = target.locator(xpath)
+                    n = loc.count()
+                    for i in range(min(n, 8)):
+                        el = loc.nth(i)
                         try:
-                            target.page.mouse.click(x, y) if hasattr(target, "page") else page.mouse.click(x, y)
+                            txt = (el.inner_text(timeout=1500) or '').strip()
+                            if '刷新' not in txt or len(txt) > 8:
+                                continue
+                            if not el.is_visible(timeout=1000):
+                                continue
+                            el.click(timeout=3000)   # Playwright 内部转换 iframe 坐标，安全
                             return True
                         except Exception:
                             continue
@@ -4846,8 +4857,27 @@ def run_account(key, cfg, stop_event, headless=False):
                         pass
                     _refresh_target_cache["target"] = None
                 # 刷新按钮可能在顶层主壳页，也可能在抢单 iframe 内（两种百度页面结构都存在）。
-                # 依次扫描：抢单 iframe → 顶层 page → 其余 frame，命中即真实点击。
-                frames = [fr for pg in ctx.pages for fr in pg.frames]
+                # V-0.0.23 关键修复：扫描范围【严格限定在抢单专属 tab】——
+                # 旧代码 frames = [fr for pg in ctx.pages for fr in pg.frames] 扫描了
+                # 【所有 tab】的 frame，包括人工打开的咨询消息页/问题详情页。当抢单页
+                # 刷新按钮暂时找不到（反爬休息/页面卡顿/DOM变化）时，扫描会继续到人工
+                # 详情页，点到那里的"刷新"元素或问题卡片 → 触发跳转/干扰人工操作。
+                # 这正是用户第2类问题"切回刷新tab却跳到咨询详情页"的第二个真凶。
+                # 现在只扫：抢单专属 tab(grab_page_ref) 的 frame → 顶层 page；
+                # 绝不碰其它 tab 的 frame。
+                scope_pages = []
+                try:
+                    # grab_page_ref 在 find_grab_frame 段(主循环)才赋值，page 加载早期
+                    # JS 就可能经 binding 调到这里 → 未定义时 NameError，安全跳过。
+                    if grab_page_ref is not None and not grab_page_ref.is_closed():
+                        scope_pages.append(grab_page_ref)
+                except NameError:
+                    pass
+                except Exception:
+                    pass
+                if page not in scope_pages:
+                    scope_pages.append(page)
+                frames = [fr for pg in scope_pages for fr in pg.frames]
                 ordered = []
                 for fr in frames:
                     try:
@@ -4855,7 +4885,9 @@ def run_account(key, cfg, stop_event, headless=False):
                             ordered.append(fr)
                     except Exception:
                         pass
-                ordered.append(page)
+                for pg in scope_pages:
+                    if pg not in ordered:
+                        ordered.append(pg)
                 for fr in frames:
                     if fr not in ordered:
                         ordered.append(fr)
