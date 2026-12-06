@@ -29,7 +29,7 @@ from datetime import datetime
 #  版本号规则：V-0.0.1 为初始化版本，之后每次提交 +0.0.1
 #  发布新版本请用同目录的 发布新版本.py，它会同步更新此处并打 git tag。
 # ============================================================
-VERSION = "0.0.23"
+VERSION = "0.0.24"
 
 # 让日志实时输出，避免被缓冲导致「看起来卡住」
 try:
@@ -1319,7 +1319,7 @@ JS_CORE = r"""
 
     /* ---------- 面板定位：默认左侧吸顶，可拖拽，位置持久化 ---------- */
     // 换 key 让老版本的"顶部居中"坐标失效；用户后续拖动仍会保存新位置。
-    const POS_KEY = '__BJH_GRABBER_POS_V2__';
+    const POS_KEY = '__BJH_GRABBER_POS_V3__';
     const FOLD_KEY = '__BJH_GRABBER_FOLD__';
     function applyPos() {
       let pos = null;
@@ -1328,7 +1328,7 @@ JS_CORE = r"""
       const ph = p.offsetHeight || 300;
       const left = (pos && Number.isFinite(pos.left))
         ? Math.max(0, Math.min(pos.left, window.innerWidth - pw))
-        : 4;  // 默认左侧吸顶
+        : Math.max(0, window.innerWidth - pw - 4);  // V-0.0.24 默认右侧，避开左侧主导航菜单
       const top = (pos && Number.isFinite(pos.top))
         ? Math.max(0, Math.min(pos.top, window.innerHeight - 40))
         : 4;  // 屏幕最顶端
@@ -1726,7 +1726,7 @@ TOP_PANEL_JS = r"""
   if (window.__BJH_TOP_PANEL__) return;
   window.__BJH_TOP_PANEL__ = true;
 
-  const POS_KEY = '__BJH_GRABBER_POS_V2__';
+  const POS_KEY = '__BJH_GRABBER_POS_V3__';
   const FOLD_KEY = '__BJH_GRABBER_FOLD__';
 
   const CSS = `
@@ -1829,7 +1829,7 @@ TOP_PANEL_JS = r"""
     const ph = p.offsetHeight || 300;
     const left = (pos && Number.isFinite(pos.left))
       ? Math.max(0, Math.min(pos.left, window.innerWidth - pw))
-      : 4;  // 默认左侧吸顶
+      : Math.max(0, window.innerWidth - pw - 4);  // V-0.0.24 默认右侧，避开左侧主导航菜单
     const top = (pos && Number.isFinite(pos.top))
       ? Math.max(0, Math.min(pos.top, window.innerHeight - 40))
       : 4;  // 屏幕最顶端（浏览器内容区顶部）
@@ -3576,19 +3576,20 @@ def _cdp_maximize_all(ctx, acc, u, hwnds):
                 seen.add(wid)
                 bounds = ses.send("Browser.getWindowBounds", {"windowId": wid})
                 cur = (bounds.get("bounds") or {}).get("windowState")
-                # V-0.0.21 防抖关键：以【该窗口自己的 CDP windowState】为准，
-                # 只有不是 maximized 才动手。已是 maximized 的窗口【零动作】——
-                # 绝不再 normal→maximized 重设（V-0.0.20 用全局 need 门禁，只要有
-                # 一个窗口未最大化就对所有窗口重设，导致已最大化窗口反复被重设抖动）。
+                # ★ V-0.0.24 尊重用户最小化（用户第4类问题：点最小化又被拉回）：
+                #   程序从不主动最小化窗口，windowState='minimized' 一定是用户手动点
+                #   了最小化按钮 → 必须尊重、绝不拉回，抢单在后台继续静默刷新。
+                #   之前 V-0.0.20 把 minimized 也当"要恢复的缩小态"强制 normal→maximized，
+                #   导致用户一最小化就被 watchdog(每1s)立刻拉回，表现为"无法最小化"。
+                if cur == "minimized":
+                    continue
+                # V-0.0.21 防抖：已 maximized 零动作；fullscreen 先 normal 再 maximized。
                 if cur == "maximized":
                     continue
-                if cur in ("minimized", "fullscreen"):
-                    # ★ 关键：最小化/全屏必须先 normal 还原，不能直接 maximized
-                    # （CDP 明确报错：To maximize a minimized/fullscreen window,
-                    #   first restore it）
+                if cur == "fullscreen":
                     ses.send("Browser.setWindowBounds", {
                         "windowId": wid, "bounds": {"windowState": "normal"}})
-                # cur == normal（还原态）或其它：直接 maximized
+                # cur == normal（还原态，如新 tab/程序操作导致缩小）→ 恢复 maximized
                 ses.send("Browser.setWindowBounds", {
                     "windowId": wid, "bounds": {"windowState": "maximized"}})
                 done = True
@@ -3662,6 +3663,12 @@ def enforce_fullscreen_watchdog(ctx, acc, force=False, quiet=False, activate=Tru
         #   会跳过；Firefox 无 CDP，仍在下面用 ShowWindow(SW_MAXIMIZE) 真最大化。
         for h in hwnds:
             try:
+                # ★ V-0.0.24：用户主动最小化(IsIconic=True)必须尊重，绝不动它——
+                # 程序从不主动最小化，这一定是用户点的最小化按钮。守护期每1秒都跑，
+                # 若这里 ShowWindow 恢复，用户就"无法最小化"（第4类问题真因）。
+                # 最小化不影响抢单：Playwright 点击/刷新在后台窗口照常执行。
+                if u.IsIconic(h):
+                    continue
                 if u.IsZoomed(h):
                     continue   # 已真正最大化 = 已铺满，零动作
                 r = wintypes.RECT()
@@ -5160,7 +5167,7 @@ def run_account(key, cfg, stop_event, headless=False):
             try:
                 # 每次启动清掉上次持久化的面板位置，恢复默认左侧吸顶——
                 # 否则上次的居中/右侧位置会浮在咨询消息页的聊天/发送区上遮住功能。
-                page.evaluate("() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); localStorage.removeItem('__BJH_GRABBER_POS_V2__'); } catch(e){} }")
+                page.evaluate("() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); localStorage.removeItem('__BJH_GRABBER_POS_V2__'); localStorage.removeItem('__BJH_GRABBER_POS_V3__'); } catch(e){} }")
                 # 写入账号类型到同源 localStorage：抢单页顶层、抢单 iframe、
                 # 抢到单后新开的会话页三者同源共享，语音播报的前缀（「教育账号」
                 # 「情感账号」）都能读到，跨标签页也不会丢。
@@ -5775,7 +5782,7 @@ def run_account(key, cfg, stop_event, headless=False):
                                             try:
                                                 _gp.evaluate(
                                                     "() => { try { localStorage.removeItem('__BJH_GRABBER_POS__'); "
-                                                    "localStorage.removeItem('__BJH_GRABBER_POS_V2__'); } catch(e){} }")
+                                                    "localStorage.removeItem('__BJH_GRABBER_POS_V2__'); localStorage.removeItem('__BJH_GRABBER_POS_V3__'); } catch(e){} }")
                                                 # 账号类型同样写入新标签页，保证恢复后的播报前缀不丢
                                                 _acc_type2 = str(acc.get("accountType") or "").strip()
                                                 if _acc_type2:
